@@ -228,7 +228,7 @@ func listMembers(ctx context.Context, client etcdMemberManager) ([]EtcdMember, e
 		if m == nil {
 			continue
 		}
-		members = append(members, EtcdMember{ID: m.ID, Name: m.Name})
+		members = append(members, EtcdMember{ID: m.ID, Name: m.Name, PeerURLs: m.PeerURLs})
 	}
 	return members, nil
 }

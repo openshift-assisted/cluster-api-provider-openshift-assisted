@@ -96,6 +96,27 @@ var _ = Describe("ValidateNetworkingRequirements", func() {
 		})
 	})
 
+	Context("When the template defines a readiness probe", func() {
+		It("should reject the conflicting probe", func() {
+			tmpl := buildMachineTemplate(
+				[]interface{}{map[string]interface{}{"name": "default", "bridge": map[string]interface{}{}}},
+				map[string]interface{}{"kubevirt.io/allow-pod-bridge-network-live-migration": ""},
+			)
+			vmiSpec, found, err := unstructured.NestedMap(tmpl.Object,
+				"spec", "template", "spec", "virtualMachineTemplate", "spec", "template", "spec")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeTrue())
+			vmiSpec["readinessProbe"] = map[string]interface{}{"tcpSocket": map[string]interface{}{"port": int64(22)}}
+			err = unstructured.SetNestedMap(tmpl.Object, vmiSpec,
+				"spec", "template", "spec", "virtualMachineTemplate", "spec", "template", "spec")
+			Expect(err).NotTo(HaveOccurred())
+
+			err = kubevirt.ValidateNetworkingRequirements(tmpl)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("conflicting readinessProbe"))
+		})
+	})
+
 	Context("When VMI spec is missing", func() {
 		It("should return an error", func() {
 			empty := &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{}}}
@@ -103,6 +124,49 @@ var _ = Describe("ValidateNetworkingRequirements", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failed to find VMI spec"))
 		})
+	})
+})
+
+var _ = Describe("EnforceNetworkingRequirements", func() {
+	It("should add a guest API readiness probe", func() {
+		machine := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"spec": map[string]interface{}{
+					"virtualMachineTemplate": map[string]interface{}{
+						"spec": map[string]interface{}{
+							"template": map[string]interface{}{
+								"spec": map[string]interface{}{
+									"domain": map[string]interface{}{
+										"devices": map[string]interface{}{
+											"interfaces": []interface{}{
+												map[string]interface{}{"name": "default", "masquerade": map[string]interface{}{}},
+											},
+										},
+									},
+									"networks": []interface{}{
+										map[string]interface{}{"name": "default", "pod": map[string]interface{}{}},
+									},
+								},
+								"metadata": map[string]interface{}{},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		err := kubevirt.EnforceNetworkingRequirements(machine, &controlplanev1alpha3.OpenshiftAssistedControlPlane{})
+		Expect(err).NotTo(HaveOccurred())
+
+		probe, found, err := unstructured.NestedMap(machine.Object,
+			"spec", "virtualMachineTemplate", "spec", "template", "spec", "readinessProbe")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(probe).To(HaveKeyWithValue("httpGet", map[string]interface{}{
+			"path":   "/readyz",
+			"port":   int64(6443),
+			"scheme": "HTTPS",
+		}))
 	})
 })
 

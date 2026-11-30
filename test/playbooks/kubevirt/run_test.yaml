@@ -56,6 +56,18 @@
         - name: Validate tenant OpenShift health
           ansible.builtin.import_role:
             name: tenant_health
+
+        - name: Validate etcd membership recovery after one VM restart
+          ansible.builtin.import_role:
+            name: tenant_recovery
+
+        - name: Wait for CAPI and CAPOA tenant readiness after recovery
+          ansible.builtin.import_role:
+            name: tenant_assert
+
+        - name: Validate tenant OpenShift health after recovery
+          ansible.builtin.import_role:
+            name: tenant_health
       always:
         - name: Gather KubeVirt and CAPOA diagnostics
           ansible.builtin.import_role:

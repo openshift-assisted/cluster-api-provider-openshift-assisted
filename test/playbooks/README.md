@@ -8,8 +8,9 @@ This directory contains Ansible playbooks for running end-to-end tests of the Cl
 an existing OpenShift management cluster with OpenShift Virtualization installed.
 It installs Assisted Service, CAPI, CAPK, and CAPOA; provisions the tenant with
 pod networking; validates CAPI, ClusterVersion, ClusterOperator, and
-MachineConfigPool health; and deletes the tenant namespace while waiting for
-finalizers.
+MachineConfigPool health; restarts one control-plane VM, verifies that its
+pod-network IP changes, and confirms that CAPOA replaces the affected Machine and
+etcd member; and deletes the tenant namespace while waiting for finalizers.
 
 ```bash
 make e2e-kubevirt-test

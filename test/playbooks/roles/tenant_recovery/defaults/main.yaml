@@ -1,0 +1,8 @@
+---
+recovery_cluster_name: "{{ cluster_name }}"
+recovery_namespace: "{{ cluster_namespace }}"
+recovery_kubeconfig: /tmp/capoa-kubevirt-tenant-kubeconfig
+recovery_member_update_retries: 120
+recovery_member_update_delay: 15
+recovery_conflict_retries: 120
+recovery_conflict_delay: 1

@@ -1,0 +1,191 @@
+---
+- name: Select control-plane machines for the one-member restart test
+  kubernetes.core.k8s_info:
+    api_version: cluster.x-k8s.io/v1beta2
+    kind: Machine
+    namespace: "{{ recovery_namespace }}"
+    label_selectors:
+      - cluster.x-k8s.io/cluster-name={{ recovery_cluster_name }}
+  register: recovery_machines
+
+- name: Assert that three running control-plane machines are available
+  ansible.builtin.assert:
+    that:
+      - recovery_machines.resources | default([]) | length == control_plane_replicas
+      - recovery_machines.resources | selectattr('status.nodeRef.name', 'defined') | list | length == control_plane_replicas
+
+- name: Record the primary and surviving machines
+  ansible.builtin.set_fact:
+    recovery_primary_machine: "{{ (recovery_machines.resources | selectattr('status.nodeRef.name', 'defined') | list)[0] }}"
+    recovery_surviving_machine: "{{ (recovery_machines.resources | selectattr('status.nodeRef.name', 'defined') | list)[1] }}"
+
+- name: Record the primary and surviving nodes
+  ansible.builtin.set_fact:
+    recovery_primary_vm_name: "{{ recovery_primary_machine.spec.infrastructureRef.name }}"
+    recovery_primary_node_name: "{{ recovery_primary_machine.status.nodeRef.name }}"
+    recovery_surviving_node_name: "{{ recovery_surviving_machine.status.nodeRef.name }}"
+
+- name: Record the original control-plane machine names
+  ansible.builtin.set_fact:
+    recovery_original_machine_names: >-
+      {{ recovery_machines.resources | map(attribute='metadata.name') | list }}
+
+- name: Read the primary tenant node before the VM restart
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ recovery_kubeconfig }}"
+    api_version: v1
+    kind: Node
+    name: "{{ recovery_primary_node_name }}"
+  register: recovery_primary_initial_node
+
+- name: Assert that the primary tenant node is available
+  ansible.builtin.assert:
+    that:
+      - recovery_primary_initial_node.resources | length == 1
+      - recovery_primary_initial_node.resources[0].status.addresses | default([]) | selectattr('type', 'equalto', 'InternalIP') | list | length > 0
+      - recovery_primary_initial_node.resources[0].status.nodeInfo.bootID | default('') | length > 0
+
+- name: Record the initial primary node boot ID and addresses
+  ansible.builtin.set_fact:
+    recovery_primary_initial_node_boot_id: "{{ recovery_primary_initial_node.resources[0].status.nodeInfo.bootID | default('') }}"
+    recovery_primary_old_node_ips: >-
+      {{ recovery_primary_initial_node.resources[0].status.addresses |
+      selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | list }}
+
+- name: Read the initial etcd member list
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ recovery_kubeconfig }}"
+      - exec
+      - -n
+      - openshift-etcd
+      - "etcd-{{ recovery_surviving_node_name }}"
+      - -c
+      - etcdctl
+      - --
+      - etcdctl
+      - member
+      - list
+      - -w
+      - json
+  register: recovery_initial_members
+  changed_when: false
+
+- name: Record the initial primary etcd member
+  ansible.builtin.set_fact:
+    recovery_primary_initial_member: >-
+      {{ (recovery_initial_members.stdout | from_json).members |
+      selectattr('name', 'equalto', recovery_primary_node_name) | first }}
+
+- name: Record the primary member's old peer IP
+  ansible.builtin.set_fact:
+    recovery_primary_old_peer_ip: >-
+      {{ recovery_primary_old_node_ips |
+      intersect(recovery_primary_initial_member.peerURLs | map('urlsplit', 'hostname') | list) | first }}
+
+- name: Restart one control-plane VM
+  ansible.builtin.include_tasks: restart_one_vm.yaml
+
+- name: Wait for CAPOA to replace the stale control-plane Machine
+  kubernetes.core.k8s_info:
+    api_version: cluster.x-k8s.io/v1beta2
+    kind: Machine
+    namespace: "{{ recovery_namespace }}"
+    label_selectors:
+      - cluster.x-k8s.io/cluster-name={{ recovery_cluster_name }}
+  register: recovery_replacement_machines
+  until:
+    - recovery_replacement_machines.resources | default([]) | length == control_plane_replicas
+    - recovery_primary_machine.metadata.name not in (recovery_replacement_machines.resources | map(attribute='metadata.name') | list)
+    - recovery_replacement_machines.resources | selectattr('status.nodeRef.name', 'defined') | list | length == control_plane_replicas
+    - >-
+      recovery_replacement_machines.resources |
+      selectattr('status.conditions', 'defined') |
+      map(attribute='status.conditions') | flatten |
+      selectattr('type', 'equalto', 'Ready') |
+      selectattr('status', 'equalto', 'True') | list | length == control_plane_replicas
+  retries: "{{ recovery_member_update_retries | int }}"
+  delay: "{{ recovery_member_update_delay | int }}"
+
+- name: Record the replacement control-plane machine
+  ansible.builtin.set_fact:
+    recovery_replacement_machine_names: >-
+      {{ recovery_replacement_machines.resources | map(attribute='metadata.name') | list |
+      difference(recovery_original_machine_names) }}
+
+- name: Assert that exactly one replacement control-plane machine remains
+  ansible.builtin.assert:
+    that:
+      - recovery_replacement_machine_names | length == 1
+    msg: >-
+      Expected exactly one Machine that was absent from the initial snapshot, got
+      {{ recovery_replacement_machine_names | default([], true) | join(', ') }}.
+
+- name: Record the replacement control-plane machine object
+  ansible.builtin.set_fact:
+    recovery_replacement_machine: >-
+      {{ recovery_replacement_machines.resources |
+      selectattr('metadata.name', 'equalto', recovery_replacement_machine_names[0]) | first }}
+
+- name: Read the replacement control-plane node
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ recovery_kubeconfig }}"
+    api_version: v1
+    kind: Node
+    name: "{{ recovery_replacement_machine.status.nodeRef.name }}"
+  register: recovery_replacement_node
+
+- name: Assert that the replacement control-plane VM uses a new IP
+  ansible.builtin.assert:
+    that:
+      - recovery_replacement_node.resources | default([]) | length == 1
+      - recovery_replacement_node.resources[0].status.addresses | default([]) |
+        selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | list |
+        difference([recovery_primary_old_peer_ip]) | length > 0
+    msg: >-
+      The replacement control-plane VM did not receive a new pod-network IP;
+      the one-member etcd replacement path cannot be exercised.
+
+- name: Read the final etcd member list
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ recovery_kubeconfig }}"
+      - exec
+      - -n
+      - openshift-etcd
+      - "etcd-{{ recovery_surviving_node_name }}"
+      - -c
+      - etcdctl
+      - --
+      - etcdctl
+      - member
+      - list
+      - -w
+      - json
+  register: recovery_final_members
+  until:
+    - recovery_final_members.rc == 0
+    - (recovery_final_members.stdout | from_json).members | length == control_plane_replicas
+    - recovery_primary_node_name not in ((recovery_final_members.stdout | from_json).members | map(attribute='name') | list)
+  retries: "{{ recovery_member_update_retries | int }}"
+  delay: "{{ recovery_member_update_delay | int }}"
+  changed_when: false
+
+- name: Wait for CAPOA to report a healthy etcd cluster
+  kubernetes.core.k8s_info:
+    api_version: controlplane.cluster.x-k8s.io/v1alpha3
+    kind: OpenshiftAssistedControlPlane
+    namespace: "{{ recovery_namespace }}"
+    name: "{{ recovery_cluster_name }}"
+  register: recovery_final_oacp
+  until:
+    - recovery_final_oacp.resources | default([]) | length == 1
+    - recovery_final_oacp.resources[0].status.conditions | default([]) |
+      selectattr('type', 'equalto', 'EtcdClusterHealthy') |
+      selectattr('status', 'equalto', 'True') | list | length == 1
+  retries: "{{ recovery_member_update_retries | int }}"
+  delay: "{{ recovery_member_update_delay | int }}"

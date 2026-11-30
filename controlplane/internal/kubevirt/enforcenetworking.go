@@ -52,6 +52,7 @@ const (
 // This function validates they are present and returns actionable error messages.
 func ValidateNetworkingRequirements(
 	infraMachineTemplate *unstructured.Unstructured,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
 ) error {
 	vmiSpec, found, err := unstructured.NestedMap(infraMachineTemplate.Object,
 		"spec", "template", "spec", "virtualMachineTemplate", "spec", "template", "spec")
@@ -61,6 +62,12 @@ func ValidateNetworkingRequirements(
 
 	if err := validateBridgeInterface(vmiSpec); err != nil {
 		return err
+	}
+
+	if IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
+		if err := validateCAPOAReadinessProbe(vmiSpec); err != nil {
+			return err
+		}
 	}
 
 	annotations, _, _ := unstructured.NestedStringMap(infraMachineTemplate.Object,
@@ -127,6 +134,24 @@ func EnforceNetworkingRequirements(
 	}
 
 	vmiSpec["evictionStrategy"] = EvictionStrategyLiveMigrateIfPossible
+	if IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
+		if err := validateCAPOAReadinessProbe(vmiSpec); err != nil {
+			return err
+		}
+
+		vmiSpec["readinessProbe"] = map[string]interface{}{
+			"httpGet": map[string]interface{}{
+				"path":   "/readyz",
+				"port":   int64(6443),
+				"scheme": "HTTPS",
+			},
+			"initialDelaySeconds": int64(10),
+			"periodSeconds":       int64(5),
+			"timeoutSeconds":      int64(2),
+			"failureThreshold":    int64(3),
+			"successThreshold":    int64(1),
+		}
+	}
 
 	if err := unstructured.SetNestedMap(infraMachine.Object, vmiSpec,
 		"spec", "virtualMachineTemplate", "spec", "template", "spec"); err != nil {
@@ -145,6 +170,15 @@ func EnforceNetworkingRequirements(
 		return fmt.Errorf("failed to set VMI template annotations: %w", err)
 	}
 
+	return nil
+}
+
+func validateCAPOAReadinessProbe(vmiSpec map[string]interface{}) error {
+	if _, exists := vmiSpec["readinessProbe"]; exists {
+		return fmt.Errorf(
+			"KubevirtMachineTemplate defines a conflicting readinessProbe; " +
+				"CAPOA must set the HTTPS kube-apiserver /readyz probe required for pod-network control-plane VMs")
+	}
 	return nil
 }
 

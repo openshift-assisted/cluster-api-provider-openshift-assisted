@@ -1,0 +1,11 @@
+---
+# The original VMI and Node are captured before deletion. CAPOA may replace
+# both objects during recovery, so the replacement checks must not poll them.
+- name: Delete the primary control-plane VMI
+  kubernetes.core.k8s:
+    api_version: kubevirt.io/v1
+    kind: VirtualMachineInstance
+    name: "{{ recovery_primary_vm_name }}"
+    namespace: "{{ recovery_namespace }}"
+    state: absent
+    wait: false

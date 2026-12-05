@@ -63,6 +63,10 @@ func ValidateNetworkingRequirements(
 		return err
 	}
 
+	if err := validateCAPOAReadinessProbe(vmiSpec); err != nil {
+		return err
+	}
+
 	annotations, _, _ := unstructured.NestedStringMap(infraMachineTemplate.Object,
 		"spec", "template", "spec", "virtualMachineTemplate", "spec", "template", "metadata", "annotations")
 	if _, ok := annotations[LiveMigrationAnnotation]; !ok {
@@ -126,7 +130,23 @@ func EnforceNetworkingRequirements(
 		return fmt.Errorf("failed to enforce bridge interface: %w", err)
 	}
 
+	if err := validateCAPOAReadinessProbe(vmiSpec); err != nil {
+		return err
+	}
+
 	vmiSpec["evictionStrategy"] = EvictionStrategyLiveMigrateIfPossible
+	vmiSpec["readinessProbe"] = map[string]interface{}{
+		"httpGet": map[string]interface{}{
+			"path":   "/readyz",
+			"port":   int64(6443),
+			"scheme": "HTTPS",
+		},
+		"initialDelaySeconds": int64(10),
+		"periodSeconds":       int64(5),
+		"timeoutSeconds":      int64(2),
+		"failureThreshold":    int64(3),
+		"successThreshold":    int64(1),
+	}
 
 	if err := unstructured.SetNestedMap(infraMachine.Object, vmiSpec,
 		"spec", "virtualMachineTemplate", "spec", "template", "spec"); err != nil {
@@ -145,6 +165,15 @@ func EnforceNetworkingRequirements(
 		return fmt.Errorf("failed to set VMI template annotations: %w", err)
 	}
 
+	return nil
+}
+
+func validateCAPOAReadinessProbe(vmiSpec map[string]interface{}) error {
+	if _, exists := vmiSpec["readinessProbe"]; exists {
+		return fmt.Errorf(
+			"KubevirtMachineTemplate defines a conflicting readinessProbe; " +
+				"CAPOA must set the HTTPS kube-apiserver /readyz probe required for pod-network control-plane VMs")
+	}
 	return nil
 }
 

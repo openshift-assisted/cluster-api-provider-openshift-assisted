@@ -68,4 +68,12 @@ const (
 	// EtcdOrphanMembersDetectedReason documents that orphaned etcd members were detected
 	// but cannot be removed because provisioning machines exist.
 	EtcdOrphanMembersDetectedReason = "EtcdOrphanMembersDetected"
+
+	// EtcdPeerURLMismatchReason documents that an etcd member peer URL no longer
+	// matches its KubeVirt pod-network node IP.
+	EtcdPeerURLMismatchReason = "EtcdPeerURLMismatch"
+
+	// EtcdMemberReplacementPendingReason documents that CAPOA is replacing a
+	// control-plane Machine whose etcd member can no longer use its pod-network address.
+	EtcdMemberReplacementPendingReason = "EtcdMemberReplacementPending"
 )

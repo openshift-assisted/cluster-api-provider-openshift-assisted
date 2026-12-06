@@ -796,10 +796,10 @@ func markKubernetesVersionCondition(oacp *controlplanev1alpha3.OpenshiftAssisted
 	setConditionTrue(oacp, controlplanev1alpha3.KubernetesVersionAvailableCondition)
 }
 
-// Ensures dependencies are deleted before allowing the OpenshiftAssistedControlPlane to be deleted
-// Deletes the ClusterDeployment (which deletes the AgentClusterInstall)
-// Machines, InfraMachines, and OpenshiftAssistedConfigs get auto-deleted when the oacp has a deletion timestamp - this deprovisions the BMH automatically
-// TODO: should we handle watching until all machines & openshiftassistedconfigs are deleted too?
+// Ensures dependencies are deleted before allowing the OpenshiftAssistedControlPlane to be deleted.
+// The ClusterDeployment deletion removes the AgentClusterInstall. Owned Machines are deleted
+// explicitly, and the OACP finalizer remains until they are gone so the parent Cluster also
+// remains available to the CAPI Machine controller.
 func (r *OpenshiftAssistedControlPlaneReconciler) handleDeletion(ctx context.Context, oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) error {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -826,9 +826,57 @@ func (r *OpenshiftAssistedControlPlaneReconciler) handleDeletion(ctx context.Con
 		return err
 	}
 
+	machinesRemaining, err := r.deleteOwnedMachines(ctx, oacp)
+	if err != nil {
+		return err
+	}
+	if machinesRemaining {
+		log.V(logutil.InfoLevel).Info("waiting for owned Machines to be deleted before removing finalizer")
+		return nil
+	}
+
 	// will be updated in the deferred function
 	controllerutil.RemoveFinalizer(oacp, oacpFinalizer)
 	return nil
+}
+
+// deleteOwnedMachines requests deletion of every Machine controlled by the OACP and reports
+// whether any of those Machines still exist. Keeping the OACP finalizer while Machines remain
+// prevents namespace garbage collection from removing the parent Cluster first; without it,
+// the CAPI Machine controller cannot complete Machine deletion.
+func (r *OpenshiftAssistedControlPlaneReconciler) deleteOwnedMachines(ctx context.Context, oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) (bool, error) {
+	machineList := &clusterv1.MachineList{}
+	if err := r.List(ctx, machineList, client.InNamespace(oacp.Namespace)); err != nil {
+		return false, fmt.Errorf("failed to list machines: %w", err)
+	}
+
+	var errs []error
+	for i := range machineList.Items {
+		machine := &machineList.Items[i]
+		if !metav1.IsControlledBy(machine, oacp) {
+			continue
+		}
+		if !machine.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := r.Delete(ctx, machine); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("failed to delete Machine %s/%s: %w", machine.Namespace, machine.Name, err))
+		}
+	}
+	if err := kerrors.NewAggregate(errs); err != nil {
+		return false, err
+	}
+
+	machineList = &clusterv1.MachineList{}
+	if err := r.List(ctx, machineList, client.InNamespace(oacp.Namespace)); err != nil {
+		return false, fmt.Errorf("failed to list machines: %w", err)
+	}
+	for i := range machineList.Items {
+		if metav1.IsControlledBy(&machineList.Items[i], oacp) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // clearPreTerminateHooks removes the pre-terminate hook annotation from all machines

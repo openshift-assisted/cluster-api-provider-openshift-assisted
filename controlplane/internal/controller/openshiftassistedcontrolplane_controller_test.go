@@ -1449,8 +1449,8 @@ var _ = Describe("Pre-terminate hook and etcd cleanup", func() {
 		})
 	})
 
-	Context("handleDeletion clears pre-terminate hooks", func() {
-		It("should clear pre-terminate hook annotations from all owned machines during OACP deletion", func() {
+	Context("handleDeletion waits for owned machines", func() {
+		It("should clear hooks, delete machines, and retain the finalizer until machines are gone", func() {
 			oacp.Spec.Replicas = 3
 			Expect(k8sClient.Create(ctx, oacp)).To(Succeed())
 
@@ -1467,6 +1467,11 @@ var _ = Describe("Pre-terminate hook and etcd cleanup", func() {
 				Expect(machine.Annotations).To(HaveKey(clusterv1.PreTerminateDeleteHookAnnotationPrefix + "/oacp-etcd-cleanup"))
 			}
 
+			for i := range machineList.Items {
+				machineList.Items[i].Finalizers = []string{clusterv1.MachineFinalizer}
+				Expect(k8sClient.Update(ctx, &machineList.Items[i])).To(Succeed())
+			}
+
 			Expect(k8sClient.Get(ctx, typeNamespacedName, oacp)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, oacp)).To(Succeed())
 
@@ -1476,7 +1481,24 @@ var _ = Describe("Pre-terminate hook and etcd cleanup", func() {
 			Expect(k8sClient.List(ctx, machineList, client.InNamespace(namespace))).To(Succeed())
 			for _, machine := range machineList.Items {
 				Expect(machine.Annotations).NotTo(HaveKey(clusterv1.PreTerminateDeleteHookAnnotationPrefix + "/oacp-etcd-cleanup"))
+				Expect(machine.DeletionTimestamp).NotTo(BeNil())
 			}
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, oacp)).To(Succeed())
+			Expect(oacp.Finalizers).To(ContainElement("openshiftassistedcontrolplane.controlplane.cluster.x-k8s.io/deprovision"))
+
+			for i := range machineList.Items {
+				machineList.Items[i].Finalizers = nil
+				Expect(k8sClient.Update(ctx, &machineList.Items[i])).To(Succeed())
+			}
+
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClient.List(ctx, machineList, client.InNamespace(namespace))).To(Succeed())
+			Expect(machineList.Items).To(BeEmpty())
+			err = k8sClient.Get(ctx, typeNamespacedName, oacp)
+			Expect(errors.IsNotFound(err)).To(BeTrue())
 		})
 	})
 

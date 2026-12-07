@@ -37,7 +37,7 @@ func GenerateDNSProxyManifests(
 	namespace string,
 	infraClusterDNSServiceIP string,
 ) []ManifestEntry {
-	return GenerateDNSProxyManifestsWithIPs(clusterName, baseDomain, namespace, infraClusterDNSServiceIP, nil, nil)
+	return GenerateDNSProxyManifestsWithIPs(clusterName, baseDomain, namespace, infraClusterDNSServiceIP, nil, "")
 }
 
 // GenerateDNSProxyManifestsWithIPs generates the manifests for the DNS proxy DaemonSet
@@ -49,31 +49,34 @@ func GenerateDNSProxyManifests(
 // connect on port 22623, and the service routes to the bootstrap node running MCS.
 //
 // Lessons learned from production debugging:
-// - CoreDNS template plugin wildcard entries MUST use Go template syntax {{ .Name }}
-//   (NOT {[.Name]} which produces malformed DNS responses that resolvers silently ignore)
-// - The dns-proxy pods must use the infra cluster DNS service IP (typically 172.30.0.10)
-//   as their upstream, not node IPs (which may be unreachable from pods in bridge mode)
-// - api-int MUST resolve to the API service ClusterIP (not individual VM IPs) to ensure
-//   MCS traffic reaches the bootstrap node during installation via Kubernetes service routing
+//   - CoreDNS template plugin wildcard entries MUST use Go template syntax {{ .Name }}
+//     (NOT {[.Name]} which produces malformed DNS responses that resolvers silently ignore)
+//   - The dns-proxy pods must use the infra cluster DNS service IP (typically 172.30.0.10)
+//     as their upstream, not node IPs (which may be unreachable from pods in bridge mode)
+//   - api-int MUST resolve to the API service ClusterIP (not individual VM IPs) to ensure
+//     MCS traffic reaches the bootstrap node during installation via Kubernetes service routing
 func GenerateDNSProxyManifestsWithIPs(
 	clusterName string,
 	baseDomain string,
 	namespace string,
 	infraClusterDNSServiceIP string,
 	apiIPs []string,
-	ingressIPs []string,
+	ingressCNAME string,
 ) []ManifestEntry {
 	fqdn := fmt.Sprintf("%s.%s", clusterName, baseDomain)
+	if infraClusterDNSServiceIP == "" {
+		infraClusterDNSServiceIP = DefaultInfraClusterDNSIP
+	}
 
 	manifests := make([]ManifestEntry, 0, 2)
 
-	corefile := generateCorefile(fqdn, infraClusterDNSServiceIP, apiIPs, ingressIPs)
+	corefile := generateCorefile(fqdn, infraClusterDNSServiceIP, apiIPs)
 	// Always include the apps server block so CoreDNS loads the file plugin at
-	// startup. When IngressIPs become available later, the file plugin's built-in
+	// startup. When the CNAME becomes available later, the file plugin's built-in
 	// zone reload (triggered by SOA serial change) picks up new records without
 	// requiring a pod restart.
-	corefileContent := generateAppsCorefile(fqdn) + corefile
-	appsDbContent := generateAppsZoneFile(fqdn, ingressIPs)
+	corefileContent := generateCatchAllCorefile(infraClusterDNSServiceIP) + generateAppsCorefile(fqdn) + corefile
+	appsDbContent := generateAppsZoneFile(fqdn, ingressCNAME)
 
 	cmData := fmt.Sprintf(`apiVersion: v1
 kind: ConfigMap
@@ -158,8 +161,7 @@ spec:
 // across all CoreDNS versions.
 //
 // apiIPs: IP addresses for api/api-int resolution
-// ingressIPs: IP addresses for *.apps ingress resolution
-func generateCorefile(fqdn string, upstreamDNS string, apiIPs []string, ingressIPs []string) string {
+func generateCorefile(fqdn string, upstreamDNS string, apiIPs []string) string {
 	escapedFQDN := strings.ReplaceAll(fqdn, ".", "[.]")
 
 	// Partition IPs by address family for correct CoreDNS template matching
@@ -175,8 +177,8 @@ func generateCorefile(fqdn string, upstreamDNS string, apiIPs []string, ingressI
 		}
 	}
 
-	// If no IPs are known yet, use forward-only mode
-	if len(apiIPs) == 0 && len(ingressIPs) == 0 {
+	// If no API IP is known yet, use forward-only mode
+	if len(apiIPs) == 0 {
 		return fmt.Sprintf(`%s:5353 {
     errors
     log
@@ -254,6 +256,18 @@ func generateCorefile(fqdn string, upstreamDNS string, apiIPs []string, ingressI
 `, fqdn, templates)
 }
 
+// generateCatchAllCorefile lets the file plugin resolve CNAME targets outside
+// the tenant zones by forwarding those lookups to the infra cluster DNS.
+func generateCatchAllCorefile(upstreamDNS string) string {
+	return fmt.Sprintf(`.:5353 {
+    errors
+    log
+    forward . %s
+    cache 30
+}
+`, upstreamDNS)
+}
+
 // generateAppsCorefile generates a separate CoreDNS server block for the *.apps
 // subdomain using the file plugin with a wildcard zone file.
 func generateAppsCorefile(fqdn string) string {
@@ -266,29 +280,27 @@ func generateAppsCorefile(fqdn string) string {
 `, fqdn)
 }
 
-// generateAppsZoneFile generates a DNS zone file with wildcard A records for the
-// *.apps subdomain. This is used by the CoreDNS file plugin.
-// The SOA serial is derived from the IP list so that the file plugin detects
+// generateAppsZoneFile generates a DNS zone file with a wildcard CNAME record
+// for the *.apps subdomain. This is used by the CoreDNS file plugin.
+// The SOA serial is derived from the CNAME target so that the file plugin detects
 // zone changes and reloads automatically.
-func generateAppsZoneFile(fqdn string, ingressIPs []string) string {
-	var records string
-	for _, ip := range ingressIPs {
-		records += fmt.Sprintf("*  60   IN %s   %s\n", dnsRecordType(ip), ip)
+func generateAppsZoneFile(fqdn string, ingressCNAME string) string {
+	records := ""
+	if ingressCNAME != "" {
+		records = fmt.Sprintf("*  60   IN CNAME   %s\n", absoluteDNSName(ingressCNAME))
 	}
-	serial := zoneSerial(ingressIPs)
+	serial := zoneSerial(ingressCNAME)
 	return fmt.Sprintf(`$ORIGIN apps.%s.
 @  3600 IN SOA ns.tenant-dns.svc.cluster.local. admin.tenant-dns.svc.cluster.local. %d 3600 900 604800 30
 @  3600 IN NS  ns.tenant-dns.svc.cluster.local.
 %s`, fqdn, serial, records)
 }
 
-// zoneSerial returns a deterministic SOA serial derived from the given IPs.
-// When IPs change the serial changes, triggering CoreDNS file plugin reload.
-func zoneSerial(ips []string) uint32 {
+// zoneSerial returns a deterministic SOA serial derived from the given target.
+// When the target changes the serial changes, triggering CoreDNS file plugin reload.
+func zoneSerial(target string) uint32 {
 	h := fnv.New32a()
-	for _, ip := range ips {
-		h.Write([]byte(ip))
-	}
+	h.Write([]byte(target))
 	s := h.Sum32()
 	if s == 0 {
 		return 1

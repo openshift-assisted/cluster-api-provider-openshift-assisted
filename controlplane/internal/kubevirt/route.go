@@ -19,6 +19,7 @@ package kubevirt
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -28,6 +29,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+const hubRouterServiceName = "router-default"
 
 var (
 	routeGVK             = schema.GroupVersionKind{Group: "route.openshift.io", Version: "v1", Kind: "Route"}
@@ -126,6 +129,39 @@ func EnsureIngressControllerWildcardPolicy(ctx context.Context, c client.Client)
 
 	log.Info("patched IngressController to allow wildcard routes")
 	return nil
+}
+
+// GetHubRouterCanonicalHostname returns the canonical hostname of the default
+// hub router. Unlike a Route status, IngressController.status.domain does not
+// depend on admission of a tenant Route.
+func GetHubRouterCanonicalHostname(ctx context.Context, c client.Reader) (string, error) {
+	ingressController := &unstructured.Unstructured{}
+	ingressController.SetGroupVersionKind(ingressControllerGVK)
+
+	if err := c.Get(ctx, types.NamespacedName{
+		Name:      "default",
+		Namespace: "openshift-ingress-operator",
+	}, ingressController); err != nil {
+		return "", fmt.Errorf("failed to get default IngressController: %w", err)
+	}
+
+	domain, found, err := unstructured.NestedString(ingressController.Object, "status", "domain")
+	if err != nil {
+		return "", fmt.Errorf("failed to read default IngressController status domain: %w", err)
+	}
+	if !found || strings.TrimSpace(domain) == "" {
+		return "", nil
+	}
+
+	domain = strings.TrimSuffix(strings.TrimSpace(domain), ".")
+	return absoluteDNSName(hubRouterServiceName + "." + domain), nil
+}
+
+func absoluteDNSName(hostname string) string {
+	if strings.HasSuffix(hostname, ".") {
+		return hostname
+	}
+	return hostname + "."
 }
 
 func buildPassthroughRoute(name, namespace, host, serviceName string, targetPort int, wildcardPolicy string) (*unstructured.Unstructured, error) {

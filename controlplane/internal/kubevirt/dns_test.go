@@ -21,6 +21,51 @@ var _ = Describe("DNS Proxy Manifests", func() {
 		})
 	})
 
+	Describe("GenerateDNSProxyManifestsWithIPs", func() {
+		It("should generate a wildcard CNAME for tenant apps DNS", func() {
+			manifests := kubevirt.GenerateDNSProxyManifestsWithIPs(
+				"test-cluster",
+				"apps.mgmt.example.com",
+				"test-ns",
+				"10.96.0.10",
+				[]string{"10.96.0.1"},
+				"router-default.apps.mgmt.example.com",
+			)
+
+			Expect(manifests).To(HaveLen(2))
+			Expect(manifests[0].Content).To(ContainSubstring(
+				"*  60   IN CNAME   router-default.apps.mgmt.example.com.",
+			))
+		})
+
+		It("should forward external CNAME targets to the infra DNS service", func() {
+			manifests := kubevirt.GenerateDNSProxyManifestsWithIPs(
+				"test-cluster",
+				"apps.mgmt.example.com",
+				"test-ns",
+				"10.96.0.10",
+				[]string{"10.96.0.1"},
+				"router-default.apps.mgmt.example.com",
+			)
+
+			Expect(manifests[0].Content).To(ContainSubstring(".:5353"))
+			Expect(manifests[0].Content).To(ContainSubstring("forward . 10.96.0.10"))
+		})
+
+		It("should omit the apps CNAME when the router hostname is unavailable", func() {
+			manifests := kubevirt.GenerateDNSProxyManifestsWithIPs(
+				"test-cluster",
+				"apps.mgmt.example.com",
+				"test-ns",
+				"10.96.0.10",
+				[]string{"10.96.0.1"},
+				"",
+			)
+
+			Expect(manifests[0].Content).NotTo(ContainSubstring("IN CNAME"))
+		})
+	})
+
 	Describe("GenerateTenantDNSForwarderManifests", func() {
 		It("should generate a forwarder manifest with node IPs", func() {
 			manifests := kubevirt.GenerateTenantDNSForwarderManifests(

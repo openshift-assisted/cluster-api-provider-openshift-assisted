@@ -1483,7 +1483,11 @@ func (r *OpenshiftAssistedControlPlaneReconciler) scaleUpControlPlane(ctx contex
 	}
 	infraCoreDNSIP := ""
 	if isKubeVirtInfra(cluster) {
-		infraCoreDNSIP = kubevirt.GetInfraCoreDNSIP(ctx, r.Client)
+		var err error
+		infraCoreDNSIP, err = kubevirt.GetInfraCoreDNSIP(ctx, r.Client)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve infra CoreDNS ClusterIP: %w", err)
+		}
 	}
 	bootstrapConfig := r.generateOpenshiftAssistedConfig(oacp, cluster.Name, name, apiServiceIP, infraCoreDNSIP, cluster)
 	_ = controllerutil.SetOwnerReference(oacp, bootstrapConfig, r.Scheme)

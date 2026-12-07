@@ -5,23 +5,23 @@ current_version=${1:-}
 next_version=${2:-}
 freeze_version=${3:-}
 
-SYNC_BRANCH_FILE=".github/workflows/sync-branch.yaml"
+FFWD_BRANCHES_FILE=".github/ffwd-branches"
 
 if [[ "${CI:-}" != "true" ]]; then
     git fetch --all
 fi
 
-# Auto-detect versions from sync-branch.yaml if not all provided
+# Auto-detect versions from .github/ffwd-branches if not all provided
 if [[ -z "${current_version}" || -z "${next_version}" || -z "${freeze_version}" ]]; then
-    if [ ! -f "${SYNC_BRANCH_FILE}" ]; then
-        echo "Error: ${SYNC_BRANCH_FILE} does not exist, cannot auto-detect versions"
+    if [ ! -f "${FFWD_BRANCHES_FILE}" ]; then
+        echo "Error: ${FFWD_BRANCHES_FILE} does not exist, cannot auto-detect versions"
         exit 1
     fi
 
-    branches_list=$(grep 'BRANCHES:' "${SYNC_BRANCH_FILE}" | head -1 | sed 's/^.*BRANCHES:[[:space:]]*//' | xargs)
+    branches_list=$(xargs < "${FFWD_BRANCHES_FILE}")
 
     if [[ -z "${branches_list}" ]]; then
-        echo "Error: Could not parse BRANCHES from ${SYNC_BRANCH_FILE}"
+        echo "Error: Could not parse branches from ${FFWD_BRANCHES_FILE}"
         exit 1
     fi
 
@@ -30,7 +30,7 @@ if [[ -z "${current_version}" || -z "${next_version}" || -z "${freeze_version}" 
     mapfile -t sorted_versions < <(printf '%s\n' ${branches_list} | sed 's/^backplane-//' | sort -t. -k1,1n -k2,2n)
 
     if [[ "${#sorted_versions[@]}" -lt 2 ]]; then
-        echo "Error: Expected at least two branches in BRANCHES, got '${branches_list}'"
+        echo "Error: Expected at least two branches in ${FFWD_BRANCHES_FILE}, got '${branches_list}'"
         exit 1
     fi
 
@@ -41,9 +41,9 @@ if [[ -z "${current_version}" || -z "${next_version}" || -z "${freeze_version}" 
     current_minor=$(echo "${current_version}" | cut -d. -f2)
     next_version="${current_major}.$((current_minor + 1))"
 
-    echo "Auto-detected from ${SYNC_BRANCH_FILE}:"
-    echo "  Freeze: ${freeze_version} (newest-but-one in BRANCHES)"
-    echo "  Current: ${current_version} (newest in BRANCHES, promoted)"
+    echo "Auto-detected from ${FFWD_BRANCHES_FILE}:"
+    echo "  Freeze: ${freeze_version} (newest-but-one branch)"
+    echo "  Current: ${current_version} (newest branch, promoted)"
     echo "  Next: ${next_version} (new pre-staged branch)"
 fi
 
@@ -149,35 +149,32 @@ fi
 mv renovate.updated.json renovate.json
 git add renovate.json
 
-# Update sync-branch.yaml
-if [ ! -f "${SYNC_BRANCH_FILE}" ]; then
-    echo "Error: ${SYNC_BRANCH_FILE} does not exist"
+# Update the fast-forward branch list: drop the frozen branch, append the
+# next pre-staged branch. The list is kept in a plain data file (not inside
+# a workflow file) so GITHUB_TOKEN can push this change; tokens without the
+# workflows permission cannot modify workflow files, and GITHUB_TOKEN cannot
+# be granted that permission.
+if [ ! -f "${FFWD_BRANCHES_FILE}" ]; then
+    echo "Error: ${FFWD_BRANCHES_FILE} does not exist"
     exit 1
 fi
 
-# Update sync-branch.yaml: drop the frozen branch, append the next pre-staged branch
-branches_list=$(grep 'BRANCHES:' "${SYNC_BRANCH_FILE}" | head -1 | sed 's/^.*BRANCHES:[[:space:]]*//' | xargs)
+branches_list=$(xargs < "${FFWD_BRANCHES_FILE}")
 if [[ -z "${branches_list}" ]]; then
-    echo "Error: Could not parse BRANCHES from ${SYNC_BRANCH_FILE}"
+    echo "Error: Could not parse branches from ${FFWD_BRANCHES_FILE}"
     exit 1
 fi
 
-if ! printf '%s\n' ${branches_list} | grep -qx "${freeze_branch}"; then
-    echo "Error: ${freeze_branch} not found in BRANCHES of ${SYNC_BRANCH_FILE}"
+if ! grep -qx "${freeze_branch}" "${FFWD_BRANCHES_FILE}"; then
+    echo "Error: ${freeze_branch} not found in ${FFWD_BRANCHES_FILE}"
     exit 1
 fi
 
-new_branches_list=$(printf '%s\n' ${branches_list} | grep -v "^${freeze_branch}$" | xargs)
-new_branches_list="${new_branches_list} ${next_branch}"
+grep -v "^${freeze_branch}$" "${FFWD_BRANCHES_FILE}" > "${FFWD_BRANCHES_FILE}.new"
+mv "${FFWD_BRANCHES_FILE}.new" "${FFWD_BRANCHES_FILE}"
+printf '%s\n' "${next_branch}" >> "${FFWD_BRANCHES_FILE}"
 
-sed -i "s|BRANCHES:.*$|BRANCHES: ${new_branches_list}|" "${SYNC_BRANCH_FILE}"
-
-if [[ "$(grep 'BRANCHES:' "${SYNC_BRANCH_FILE}" | head -1 | sed 's/^.*BRANCHES:[[:space:]]*//' | xargs)" != "${new_branches_list}" ]]; then
-    echo "Error: Failed to update branches in ${SYNC_BRANCH_FILE}"
-    exit 1
-fi
-
-git add "${SYNC_BRANCH_FILE}"
+git add "${FFWD_BRANCHES_FILE}"
 
 # Update cpe label version in Dockerfiles
 for df in Dockerfile.j2 Dockerfile.bootstrap-provider Dockerfile.controlplane-provider; do
@@ -196,7 +193,7 @@ done
 
 # Commit
 if [[ "${CI:-}" == "true" ]]; then
-    if git commit -m "Prepare release branch ${current_branch} with updated Tekton YAML, Dockerfiles, sync-branch.yaml and renovate.json"; then
+    if git commit -m "Prepare release branch ${current_branch} with updated Tekton YAML, Dockerfiles, ffwd-branches and renovate.json"; then
         echo "Changes committed successfully"
     else
         echo "No changes to commit"

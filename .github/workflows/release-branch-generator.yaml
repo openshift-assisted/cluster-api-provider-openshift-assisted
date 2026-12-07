@@ -8,37 +8,35 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
 jobs:
   create-release:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Generate GitHub App Token
-        id: generate_token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ steps.generate_token.outputs.token }}
+          ref: master
 
       - name: Configure Git
         run: |
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global user.name "github-actions[bot]"
 
-      - name: Detect versions from sync-branch.yaml
+      - name: Detect versions from .github/ffwd-branches
         run: |
-          SYNC_FILE=".github/workflows/sync-branch.yaml"
+          FFWD_BRANCHES_FILE=".github/ffwd-branches"
 
-          BRANCHES_LIST=$(grep 'BRANCHES:' "${SYNC_FILE}" | head -1 | sed 's/^.*BRANCHES:[[:space:]]*//' | xargs)
+          BRANCHES_LIST=$(xargs < "${FFWD_BRANCHES_FILE}")
 
           if [ -z "${BRANCHES_LIST}" ]; then
-            echo "::error::Could not parse BRANCHES from ${SYNC_FILE}"
+            echo "::error::Could not parse branches from ${FFWD_BRANCHES_FILE}"
             exit 1
           fi
 
@@ -47,7 +45,7 @@ jobs:
           mapfile -t SORTED_VERSIONS < <(printf '%s\n' ${BRANCHES_LIST} | sed 's/^backplane-//' | sort -t. -k1,1n -k2,2n)
 
           if [ "${#SORTED_VERSIONS[@]}" -lt 2 ]; then
-            echo "::error::Expected at least two branches in BRANCHES, got '${BRANCHES_LIST}'"
+            echo "::error::Expected at least two branches in ${FFWD_BRANCHES_FILE}, got '${BRANCHES_LIST}'"
             exit 1
           fi
 
@@ -88,8 +86,11 @@ jobs:
 
           git checkout -B "${NEXT_BRANCH}"
           git push origin "${NEXT_BRANCH}" --force
+          # Pushes made with GITHUB_TOKEN do not trigger other workflows, so
+          # dispatch the image publisher explicitly.
+          gh workflow run publish_images.yaml --ref "${NEXT_BRANCH}"
         env:
-          GITHUB_TOKEN: ${{ steps.generate_token.outputs.token }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create working branch and update files
         run: |
@@ -101,7 +102,7 @@ jobs:
           git push origin "${PR_BRANCH}" --force
         env:
           CI: "true"
-          GITHUB_TOKEN: ${{ steps.generate_token.outputs.token }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create Pull Request
         run: |
@@ -119,4 +120,4 @@ jobs:
             echo "PR #${PR_NUMBER} already exists"
           fi
         env:
-          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -13,8 +13,6 @@ permissions:
 jobs:
   fast-forward:
     runs-on: ubuntu-latest
-    env:
-      BRANCHES: backplane-5.1 backplane-5.2
 
     steps:
       - name: Checkout repo
@@ -28,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           failures=0
-          for branch in ${BRANCHES}; do
+          for branch in $(xargs < .github/ffwd-branches); do
             echo "Fast-forwarding ${branch} to origin/master"
             if ! git checkout -B "${branch}" "origin/${branch}"; then
               echo "::error::origin/${branch} not found; create it from master first"

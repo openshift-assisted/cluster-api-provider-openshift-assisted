@@ -31,12 +31,14 @@ import (
 
 	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 )
 
 func newOACP(ccmEnabled bool, csiEnabled bool, infraSC string) *controlplanev1alpha3.OpenshiftAssistedControlPlane {
@@ -371,6 +373,14 @@ var _ = Describe("CSI Manifests", func() {
 		Expect(result[10].Filename).To(Equal("11-csi-operator-rbac.yaml"))
 		Expect(result[11].Filename).To(Equal("12-csi-operator-script.yaml"))
 		Expect(result[12].Filename).To(Equal("13-csi-operator-deployment.yaml"))
+
+		var controllerRole rbacv1.ClusterRole
+		Expect(yaml.Unmarshal([]byte(result[4].Content), &controllerRole)).To(Succeed())
+		Expect(controllerRole.Rules).To(ContainElement(rbacv1.PolicyRule{
+			APIGroups: []string{""},
+			Resources: []string{"persistentvolumeclaims/status"},
+			Verbs:     []string{"update", "patch"},
+		}))
 	})
 
 	It("should omit StorageClass when infraStorageClass is empty", func() {

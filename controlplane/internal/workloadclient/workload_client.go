@@ -8,6 +8,7 @@ import (
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/util"
 	configv1 "github.com/openshift/api/config/v1"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -18,8 +19,9 @@ type WorkloadClusterClientGenerator struct {
 }
 
 type EtcdMember struct {
-	ID   uint64
-	Name string
+	ID       uint64
+	Name     string
+	PeerURLs []string
 }
 
 //go:generate mockgen -destination=mock_clientgenerator.go -package=workloadclient -source workload_client.go ClientGenerator
@@ -48,6 +50,9 @@ func (w *WorkloadClusterClientGenerator) GetWorkloadClusterClient(kubeconfig []b
 
 	schemes := runtime.NewScheme()
 	if err := configv1.Install(schemes); err != nil {
+		return nil, err
+	}
+	if err := corev1.AddToScheme(schemes); err != nil {
 		return nil, err
 	}
 	targetClient, err := client.New(restConfig, client.Options{Scheme: schemes})

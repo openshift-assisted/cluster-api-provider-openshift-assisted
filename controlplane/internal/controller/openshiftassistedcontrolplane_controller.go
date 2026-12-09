@@ -20,6 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -71,6 +74,7 @@ import (
 
 const (
 	minOpenShiftVersion               = "4.14.0"
+	kubevirtClusterKind               = "KubevirtCluster"
 	openshiftAssistedControlPlaneKind = "OpenshiftAssistedControlPlane"
 	oacpFinalizer                     = "openshiftassistedcontrolplane." + controlplanev1alpha3.Group + "/deprovision"
 	preTerminateHookAnnotation        = clusterv1.PreTerminateDeleteHookAnnotationPrefix + "/oacp-etcd-cleanup"
@@ -89,7 +93,7 @@ type OpenshiftAssistedControlPlaneReconciler struct {
 var minVersion = semver.MustParse(minOpenShiftVersion)
 
 func isKubeVirtInfra(cluster *clusterv1.Cluster) bool {
-	return cluster != nil && cluster.Spec.InfrastructureRef.Kind == "KubevirtCluster"
+	return cluster != nil && cluster.Spec.InfrastructureRef.Kind == kubevirtClusterKind
 }
 
 // resolveInfraVersion determines the API version for the infrastructure provider
@@ -1155,6 +1159,9 @@ func (r *OpenshiftAssistedControlPlaneReconciler) reconcileEtcdMembers(ctx conte
 	}
 
 	if len(unexpectedMembers) == 0 {
+		if isKubeVirtInfra(cluster) && kubevirt.IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
+			return r.reconcileEtcdMemberReplacement(ctx, oacp, cluster, allMachines, kubeconfig, etcdMembers)
+		}
 		setConditionTrue(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition)
 		return ctrl.Result{}, nil
 	}
@@ -1180,6 +1187,184 @@ func (r *OpenshiftAssistedControlPlaneReconciler) reconcileEtcdMembers(ctx conte
 	}
 
 	return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+}
+
+type etcdMemberReplacement struct {
+	member  workloadclient.EtcdMember
+	machine *clusterv1.Machine
+}
+
+func (r *OpenshiftAssistedControlPlaneReconciler) reconcileEtcdMemberReplacement(
+	ctx context.Context,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	cluster *clusterv1.Cluster,
+	allMachines collections.Machines,
+	kubeconfig []byte,
+	etcdMembers []workloadclient.EtcdMember,
+) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
+	if !isKubeVirtInfra(cluster) || !kubevirt.IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
+		return ctrl.Result{}, nil
+	}
+
+	workloadClient, err := r.WorkloadClientGenerator.GetWorkloadClusterClient(kubeconfig)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to create workload client for etcd member replacement: %w", err)
+	}
+
+	machineByNodeName := make(map[string]*clusterv1.Machine, allMachines.Len())
+	for _, machine := range allMachines.UnsortedList() {
+		if machine.Status.NodeRef.IsDefined() {
+			machineByNodeName[machine.Status.NodeRef.Name] = machine
+		}
+	}
+
+	observedMemberNames := make(map[string]struct{}, len(machineByNodeName))
+	var replacements []etcdMemberReplacement
+	unknownPeerURLState := false
+	for _, member := range etcdMembers {
+		machine, ok := machineByNodeName[member.Name]
+		if !ok {
+			continue
+		}
+		observedMemberNames[member.Name] = struct{}{}
+
+		node := &corev1.Node{}
+		if err := workloadClient.Get(ctx, types.NamespacedName{Name: member.Name}, node); err != nil {
+			if apierrors.IsNotFound(err) {
+				unknownPeerURLState = true
+				continue
+			}
+			return ctrl.Result{}, fmt.Errorf("failed to read tenant node %s for etcd member replacement: %w", member.Name, err)
+		}
+
+		nodeIPs := nodeInternalIPs(node)
+		if len(nodeIPs) == 0 {
+			log.Info("tenant node has no internal IP; deferring etcd member replacement", "node", member.Name)
+			unknownPeerURLState = true
+			continue
+		}
+
+		if etcdPeerURLsMatchNodeIPs(member.PeerURLs, nodeIPs) {
+			continue
+		}
+		replacements = append(replacements, etcdMemberReplacement{member: member, machine: machine})
+	}
+
+	if allMachines.Filter(collections.HasDeletionTimestamp).Len() > 0 ||
+		allMachines.Filter(collections.Not(collections.HasNode())).Len() > 0 ||
+		allMachines.Filter(collections.ActiveMachines).Len() < int(oacp.Spec.Replicas) {
+		setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdMemberReplacementPendingReason,
+			"waiting for control-plane Machine reconciliation to reach %d active Machines with node references", oacp.Spec.Replicas)
+		return ctrl.Result{}, nil
+	}
+
+	if len(observedMemberNames) < len(machineByNodeName) {
+		missingMemberNames := make([]string, 0, len(machineByNodeName)-len(observedMemberNames))
+		for nodeName := range machineByNodeName {
+			if _, ok := observedMemberNames[nodeName]; !ok {
+				missingMemberNames = append(missingMemberNames, nodeName)
+			}
+		}
+		sort.Strings(missingMemberNames)
+		setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdMemberReplacementPendingReason,
+			"waiting for control-plane Nodes %v to join etcd", missingMemberNames)
+		return ctrl.Result{}, nil
+	}
+
+	if len(replacements) == 0 {
+		if unknownPeerURLState {
+			setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdMemberReplacementPendingReason,
+				"deferring etcd member replacement because one or more member peer-URL states are unknown")
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		}
+		setConditionTrue(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition)
+		return ctrl.Result{}, nil
+	}
+
+	if len(replacements) > 1 {
+		names := make([]string, 0, len(replacements))
+		for _, replacement := range replacements {
+			names = append(names, replacement.member.Name)
+		}
+		setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdPeerURLMismatchReason,
+			"multiple etcd members have peer URLs that no longer match their node IPs: %v", names)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+
+	if oacp.Spec.Replicas < 3 {
+		setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdPeerURLMismatchReason,
+			"etcd member %s has a stale peer URL, but Machine replacement requires at least three control-plane replicas", replacements[0].member.Name)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+
+	replacement := replacements[0]
+	if replacement.machine == nil {
+		setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdPeerURLMismatchReason,
+			"etcd member %s has a stale peer URL but no owning Machine was found", replacement.member.Name)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+
+	if unknownPeerURLState {
+		setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdMemberReplacementPendingReason,
+			"deferring replacement of etcd member %s because another member's peer-URL state is unknown", replacement.member.Name)
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
+	log.V(logutil.InfoLevel).Info("replacing control-plane Machine with stale etcd peer URL",
+		"machine", replacement.machine.Name, "node", replacement.member.Name, "memberID", replacement.member.ID)
+	if err := r.Delete(ctx, replacement.machine); err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, fmt.Errorf("failed to delete Machine %s for etcd member replacement: %w", replacement.machine.Name, err)
+	}
+
+	setConditionFalse(oacp, controlplanev1alpha3.EtcdClusterHealthyCondition, controlplanev1alpha3.EtcdMemberReplacementPendingReason,
+		"replacing control-plane Machine %s because etcd member %s has a stale pod-network peer URL",
+		replacement.machine.Name, replacement.member.Name)
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+}
+
+func nodeInternalIPs(node *corev1.Node) []string {
+	if node == nil {
+		return nil
+	}
+	ips := make([]string, 0, len(node.Status.Addresses))
+	for _, address := range node.Status.Addresses {
+		if address.Type == corev1.NodeInternalIP && address.Address != "" {
+			ips = append(ips, address.Address)
+		}
+	}
+	return ips
+}
+
+func etcdPeerURLsMatchNodeIPs(peerURLs []string, nodeIPs []string) bool {
+	if len(peerURLs) == 0 || len(nodeIPs) == 0 {
+		return false
+	}
+
+	nodeAddressSet := make(map[string]struct{}, len(nodeIPs))
+	for _, nodeIP := range nodeIPs {
+		if parsedIP := net.ParseIP(nodeIP); parsedIP != nil {
+			nodeAddressSet[parsedIP.String()] = struct{}{}
+		}
+	}
+	if len(nodeAddressSet) == 0 {
+		return false
+	}
+
+	for _, peerURL := range peerURLs {
+		parsedURL, err := url.Parse(peerURL)
+		if err != nil {
+			return false
+		}
+		peerIP := net.ParseIP(parsedURL.Hostname())
+		if peerIP == nil {
+			return false
+		}
+		if _, ok := nodeAddressSet[peerIP.String()]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func formatEtcdMemberNames(members []workloadclient.EtcdMember) []string {

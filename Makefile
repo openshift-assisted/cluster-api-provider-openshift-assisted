@@ -104,22 +104,6 @@ e2e-kubevirt-test: e2e-test-dependencies
 	ANSIBLE_ROLES_PATH=$(CURDIR)/$(PLAYBOOK_DIR)/roles \
 	ansible-playbook $(PLAYBOOK_DIR)/kubevirt/run_test.yaml -i $(PLAYBOOK_DIR)/inventories/local_host.yaml
 
-.PHONY: versions-management-dependencies
-versions-management-dependencies:
-	pip install -r hack/versions-management/requirements.txt
-
-.PHONY: snapshots-test
-snapshots-test: e2e-test-dependencies versions-management-dependencies
-	DRY_RUN=$(DRY_RUN) bash hack/versions-management/ansible_test_runner.sh
-
-.PHONY: version-discovery
-version-discovery: versions-management-dependencies
-	DRY_RUN=$(DRY_RUN) bash hack/versions-management/version_discovery.sh
-
-.PHONY: tags-reconciliation
-tags-reconciliation: versions-management-dependencies
-	DRY_RUN=$(DRY_RUN) bash hack/versions-management/tag_reconciler.sh
-
 .PHONY: ansible-lint
 ansible-lint:
 	ANSIBLE_ROLES_PATH=$(CURDIR)/$(PLAYBOOK_DIR)/roles ansible-lint $(PLAYBOOK_DIR)

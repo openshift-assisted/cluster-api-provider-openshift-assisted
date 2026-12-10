@@ -34,8 +34,8 @@ import (
 	aimodels "github.com/openshift/assisted-service/models"
 	"github.com/pkg/errors"
 
-	logutil "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/util/log"
 	capoutil "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/util"
+	logutil "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/util/log"
 
 	hivev1 "github.com/openshift/hive/apis/hive/v1"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -54,7 +54,6 @@ import (
 	types "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	bsutil "sigs.k8s.io/cluster-api/bootstrap/util"
 	capiutil "sigs.k8s.io/cluster-api/util"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/conditions/deprecated/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -146,7 +145,7 @@ func (r *OpenshiftAssistedConfigReconciler) Reconcile(ctx context.Context, req c
 	}()
 
 	// Look up the owner of this openshiftassistedconfig if there is one.
-	configOwner, err := bsutil.GetTypedConfigOwner(ctx, r.Client, config)
+	configOwner, err := GetTypedConfigOwner(ctx, r.Client, config)
 	if apierrors.IsNotFound(err) {
 		log.V(logutil.DebugLevel).Info("config owner not found")
 		return ctrl.Result{}, nil
@@ -492,7 +491,7 @@ func getSecretObjectKey(config *bootstrapv1alpha2.OpenshiftAssistedConfig) clien
 }
 
 // Deletes child resources (Agent) and removes finalizer
-func (r *OpenshiftAssistedConfigReconciler) handleDeletion(ctx context.Context, config *bootstrapv1alpha2.OpenshiftAssistedConfig, owner *bsutil.ConfigOwner, machine *clusterv1.Machine) error {
+func (r *OpenshiftAssistedConfigReconciler) handleDeletion(ctx context.Context, config *bootstrapv1alpha2.OpenshiftAssistedConfig, owner *ConfigOwner, machine *clusterv1.Machine) error {
 	log := ctrl.LoggerFrom(ctx)
 	if controllerutil.ContainsFinalizer(config, openshiftAssistedConfigFinalizer) {
 		if _, isControlPlane := config.Labels[clusterv1.MachineControlPlaneLabel]; isControlPlane &&

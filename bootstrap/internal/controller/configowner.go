@@ -1,21 +1,22 @@
-/*
-Copyright 2019 The Kubernetes Authors.
+// Copyright 2019 The Kubernetes Authors.
+// Copyright 2026 The Cluster API Provider OpenShift Assisted Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// The original source is sigs.k8s.io/cluster-api/bootstrap/util/configowner.go,
+// which upstream removed in sigs.k8s.io/cluster-api v1.14.0.
 
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-*/
-
-// Package util implements kubeadm utility functionality.
-package util
+package controller
 
 import (
 	"context"
@@ -30,7 +31,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	"sigs.k8s.io/cluster-api/controllers/external"
 	"sigs.k8s.io/cluster-api/feature"
 )
 
@@ -124,13 +124,6 @@ func (co ConfigOwner) KubernetesVersion() string {
 	return version
 }
 
-// GetConfigOwner returns the Unstructured object owning the current resource
-// using the uncached unstructured client. For performance-sensitive uses,
-// consider GetTypedConfigOwner.
-func GetConfigOwner(ctx context.Context, c client.Client, obj metav1.Object) (*ConfigOwner, error) {
-	return getConfigOwner(ctx, c, obj, GetOwnerByRef)
-}
-
 // GetTypedConfigOwner returns the Unstructured object owning the current
 // resource. The implementation ensures a typed client is used, so the objects are read from the cache.
 func GetTypedConfigOwner(ctx context.Context, c client.Client, obj metav1.Object) (*ConfigOwner, error) {
@@ -173,15 +166,6 @@ func getConfigOwner(ctx context.Context, c client.Client, obj metav1.Object, get
 		}
 	}
 	return nil, nil
-}
-
-// GetOwnerByRef finds and returns the owner by looking at the object reference.
-func GetOwnerByRef(ctx context.Context, c client.Client, ref *corev1.ObjectReference) (*ConfigOwner, error) {
-	obj, err := external.Get(ctx, c, ref)
-	if err != nil {
-		return nil, err
-	}
-	return &ConfigOwner{obj}, nil
 }
 
 // GetTypedOwnerByRef finds and returns the owner by looking at the object

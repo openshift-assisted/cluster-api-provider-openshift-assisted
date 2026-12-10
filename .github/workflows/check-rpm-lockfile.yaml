@@ -1,0 +1,291 @@
+name: Check RPM lockfile consistency
+
+on:
+  pull_request:
+    paths:
+      - rpm-prefetching/rpms.lock.yaml
+      - 'Dockerfile*'
+
+permissions:
+  contents: read
+
+jobs:
+  check-rpm-consistency:
+    name: Check RPM version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo rpm > /dev/null 2>&1
+
+      - name: Validate cross-architecture RPM version consistency
+        run: |
+          python3 - <<'PYEOF'
+          """RPM version consistency checker for multi-arch container images.
+
+          Checks:
+          1. rpms.lock.yaml: packages must have the same EVR across architectures.
+          2. Dockerfile base images: RPMs pre-installed in multi-arch base images
+             must have the same version across architectures.
+
+          This prevents EC rpm_packages.unique_version failures in Konflux builds.
+          """
+          import sys
+          import os
+          import json
+          import glob
+          import re
+          import subprocess
+          import tempfile
+          import tarfile
+
+          # Docker arch name -> RPM arch name
+          ARCH_MAP = {
+              "amd64": "x86_64",
+              "arm64": "aarch64",
+              "ppc64le": "ppc64le",
+              "s390x": "s390x",
+          }
+
+
+          def check_lockfile():
+              """Check 1: rpms.lock.yaml cross-arch EVR consistency."""
+              import yaml
+
+              lockfile_path = "rpm-prefetching/rpms.lock.yaml"
+              if not os.path.exists(lockfile_path):
+                  print("  rpms.lock.yaml not found, skipping.")
+                  return True
+
+              with open(lockfile_path) as f:
+                  data = yaml.safe_load(f)
+
+              package_versions = {}
+              for arch_entry in data.get("arches", []):
+                  arch = arch_entry["arch"]
+                  for pkg in arch_entry.get("packages", []):
+                      package_versions.setdefault(pkg["name"], {})[arch] = pkg["evr"]
+
+              skewed = {
+                  name: arch_evrs
+                  for name, arch_evrs in sorted(package_versions.items())
+                  if len(set(arch_evrs.values())) > 1
+              }
+
+              if skewed:
+                  print("  ERROR: Version skew detected in lockfile!\n")
+                  for name, arch_evrs in sorted(skewed.items()):
+                      print(f"    {name}:")
+                      for arch, evr in sorted(arch_evrs.items()):
+                          print(f"      {arch}: {evr}")
+                      print()
+                  print("  All architectures must use the same version for each package.")
+                  print("  This is required by the EC rpm_packages.unique_version rule.")
+                  return False
+
+              total = len(package_versions)
+              arches = len(data.get("arches", []))
+              print(f"  OK: All {total} packages consistent across {arches} architectures.")
+              return True
+
+
+          def find_base_images():
+              """Find FROM lines with @sha256: digests in Dockerfiles."""
+              images = {}
+              for path in sorted(glob.glob("Dockerfile*")):
+                  if path.endswith(".new") or os.path.basename(path) == "Dockerfile.distrobox":
+                      continue
+                  with open(path) as f:
+                      for line in f:
+                          m = re.match(r"^FROM\s+(\S+@sha256:[0-9a-f]+)", line.strip(), re.I)
+                          if m:
+                              ref = m.group(1)
+                              base, digest = ref.split("@", 1)
+                              base = re.sub(r":[^/]+$", "", base)
+                              clean = f"{base}@{digest}"
+                              images.setdefault(clean, set()).add(path)
+              return images
+
+
+          def get_arch_digests(image_ref):
+              """Get per-arch digests from a multi-arch image manifest."""
+              r = subprocess.run(
+                  ["skopeo", "inspect", "--raw", f"docker://{image_ref}"],
+                  capture_output=True, text=True,
+              )
+              if r.returncode != 0:
+                  print(f"    ERROR: skopeo inspect failed: {r.stderr.strip()}")
+                  return None
+
+              data = json.loads(r.stdout)
+              mt = data.get("mediaType", "")
+              if "manifest.list" not in mt and "image.index" not in mt:
+                  print(f"    Not a multi-arch image (mediaType={mt}), skipping.")
+                  return None
+
+              return {
+                  m["platform"]["architecture"]: m["digest"]
+                  for m in data.get("manifests", [])
+                  if m.get("platform", {}).get("os") == "linux"
+                  and m["platform"].get("architecture") in ARCH_MAP
+              }
+
+
+          def extract_rpms(registry_base, digest, arch_label, tmpdir):
+              """Download one arch-specific image and return {package_name: evr}."""
+              oci_dir = os.path.join(tmpdir, f"oci-{arch_label}")
+              rpmdb_dir = os.path.join(tmpdir, f"rpmdb-{arch_label}")
+              os.makedirs(oci_dir)
+              os.makedirs(rpmdb_dir)
+
+              print(f"    Downloading {arch_label}...")
+              r = subprocess.run(
+                  ["skopeo", "copy", "--remove-signatures",
+                   f"docker://{registry_base}@{digest}", f"oci:{oci_dir}:latest"],
+                  capture_output=True, text=True,
+              )
+              if r.returncode != 0:
+                  print(f"    ERROR: download failed: {r.stderr.strip()}")
+                  return None
+
+              # Walk OCI layout: index.json -> manifest -> layers
+              with open(os.path.join(oci_dir, "index.json")) as f:
+                  idx = json.load(f)
+              mf_hash = idx["manifests"][0]["digest"].split(":")[1]
+              with open(os.path.join(oci_dir, "blobs", "sha256", mf_hash)) as f:
+                  manifest = json.load(f)
+
+              # Extract var/lib/rpm/ from each layer (later layers override earlier)
+              for layer in manifest.get("layers", []):
+                  lh = layer["digest"].split(":")[1]
+                  lp = os.path.join(oci_dir, "blobs", "sha256", lh)
+                  try:
+                      try:
+                          tf = tarfile.open(lp, "r:gz")
+                      except (tarfile.ReadError, OSError):
+                          tf = tarfile.open(lp, "r:")
+                      with tf:
+                          members = [
+                              m for m in tf.getmembers()
+                              if re.match(r"\.?/?var/lib/rpm/", m.name)
+                              and ".." not in m.name
+                          ]
+                          for m in members:
+                              try:
+                                  tf.extract(m, rpmdb_dir, filter="data")
+                              except TypeError:
+                                  tf.extract(m, rpmdb_dir)
+                  except Exception:
+                      pass
+
+              # Locate rpmdb.sqlite
+              rpmdb_path = None
+              for root, _dirs, files in os.walk(rpmdb_dir):
+                  if "rpmdb.sqlite" in files:
+                      rpmdb_path = root
+                      break
+              if not rpmdb_path:
+                  print(f"    WARNING: no RPM database in {arch_label}")
+                  return None
+
+              r = subprocess.run(
+                  ["rpm", "--dbpath", rpmdb_path, "-qa",
+                   "--queryformat", "%{NAME}\t%{EVR}\n"],
+                  capture_output=True, text=True,
+              )
+              if r.returncode != 0:
+                  print(f"    ERROR: rpm query failed: {r.stderr.strip()}")
+                  return None
+
+              pkgs = {}
+              for line in r.stdout.strip().split("\n"):
+                  if "\t" in line:
+                      n, v = line.split("\t", 1)
+                      pkgs[n] = v
+              print(f"    {arch_label}: {len(pkgs)} packages")
+              return pkgs
+
+
+          def check_base_images():
+              """Check 2: Base image RPM cross-arch consistency."""
+              images = find_base_images()
+              if not images:
+                  print("  No pinned base images found, skipping.")
+                  return True
+
+              ok = True
+              for ref, sources in sorted(images.items()):
+                  print(f"\n  Image: {ref}")
+                  print(f"  Used in: {', '.join(sorted(sources))}")
+
+                  registry_base = ref.split("@")[0]
+                  arch_digests = get_arch_digests(ref)
+                  if not arch_digests:
+                      continue
+
+                  print(f"    Architectures: {', '.join(sorted(arch_digests))}")
+
+                  arch_pkgs = {}
+                  with tempfile.TemporaryDirectory() as tmpdir:
+                      for docker_arch, digest in sorted(arch_digests.items()):
+                          rpm_arch = ARCH_MAP[docker_arch]
+                          pkgs = extract_rpms(registry_base, digest, rpm_arch, tmpdir)
+                          if pkgs:
+                              arch_pkgs[rpm_arch] = pkgs
+
+                  if len(arch_pkgs) < 2:
+                      print("    WARNING: fewer than 2 arches available, cannot compare.")
+                      continue
+
+                  all_names = sorted(set().union(*arch_pkgs.values()))
+                  skewed = {}
+                  for name in all_names:
+                      versions = {a: p[name] for a, p in arch_pkgs.items() if name in p}
+                      if len(set(versions.values())) > 1:
+                          skewed[name] = versions
+
+                  if skewed:
+                      ok = False
+                      print(f"\n    ERROR: RPM version skew in base image!\n")
+                      for name, versions in sorted(skewed.items()):
+                          print(f"      {name}:")
+                          for arch, evr in sorted(versions.items()):
+                              print(f"        {arch}: {evr}")
+                          print()
+                  else:
+                      print(f"    OK: All {len(all_names)} packages consistent "
+                            f"across {len(arch_pkgs)} architectures.")
+              return ok
+
+
+          def main():
+              print("=" * 60)
+              print("RPM Version Consistency Check")
+              print("=" * 60)
+
+              print("\n--- Check 1: Lockfile (rpms.lock.yaml) ---")
+              lockfile_ok = check_lockfile()
+
+              print("\n--- Check 2: Base image RPMs ---")
+              base_ok = check_base_images()
+
+              print("\n" + "=" * 60)
+              if lockfile_ok and base_ok:
+                  print("All checks passed.")
+                  sys.exit(0)
+              else:
+                  if not lockfile_ok:
+                      print("FAILED: Lockfile has cross-arch version skew.")
+                  if not base_ok:
+                      print("FAILED: Base image has cross-arch RPM version skew.")
+                  print("\nThis causes EC rpm_packages.unique_version failures.")
+                  sys.exit(1)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF

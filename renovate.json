@@ -63,6 +63,9 @@
             "addLabels": [
                 "rpm-lockfile"
             ],
+            "schedule": [
+                "on Saturday"
+            ],
             "matchManagers": [
                 "rpm-lockfile"
             ]
@@ -75,11 +78,6 @@
             "addLabels": [
                 "ubi"
             ],
-            "postUpgradeTasks": {
-                "commands": ["rpm-lockfile-prototype rpms.in.yaml"],
-                "fileFilters": ["rpm-prefetching/rpms.lock.yaml"],
-                "executionMode": "update"
-            },
             "baseBranchPatterns": [
                 "backplane-2.10",
                 "backplane-2.11",

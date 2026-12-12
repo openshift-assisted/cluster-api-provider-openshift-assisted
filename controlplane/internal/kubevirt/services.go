@@ -31,14 +31,17 @@ import (
 const (
 	APIServiceNameSuffix     = "-api"
 	IngressServiceNameSuffix = "-ingress"
+
+	tenantIngressNamespace = "openshift-ingress"
+	defaultRouterLabel     = "ingresscontroller.operator.openshift.io/deployment-ingresscontroller"
 )
 
-// ServiceIPs holds the ClusterIPs assigned to the tenant cluster services.
-// These are used by the DNS proxy to provide stable name resolution for
-// api/api-int and *.apps domains during and after installation.
-type ServiceIPs struct {
-	APIClusterIP     string
-	IngressClusterIP string
+// ServiceDNSConfig holds the values used by the DNS proxy to provide stable
+// name resolution for api/api-int and *.apps domains during and after
+// installation.
+type ServiceDNSConfig struct {
+	APIClusterIP string
+	IngressCNAME string
 }
 
 // EnsureExternalAccessServices creates ClusterIP Services on the infra cluster
@@ -51,15 +54,16 @@ type ServiceIPs struct {
 // The Ingress service exposes ports 443 (HTTPS) and 80 (HTTP) for tenant
 // cluster ingress traffic forwarded through the wildcard Route.
 //
-// The selector uses the CAPI cluster label (cluster.x-k8s.io/cluster-name) which
-// is automatically set by CAPK on all virt-launcher pods for the cluster.
+// API traffic selects control-plane VMs. Pod-network ingress traffic is backed
+// by controller-managed core Endpoints. Bridge networking retains its
+// control-plane selector.
 func EnsureExternalAccessServices(
 	ctx context.Context,
 	c client.Client,
 	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
 	clusterName string,
 	namespace string,
-) (*ServiceIPs, error) {
+) (*ServiceDNSConfig, error) {
 	apiSvc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      clusterName + APIServiceNameSuffix,
@@ -74,8 +78,8 @@ func EnsureExternalAccessServices(
 		}
 		apiSvc.Spec.Type = corev1.ServiceTypeClusterIP
 		apiSvc.Spec.Selector = map[string]string{
-			LabelCAPIClusterName:    clusterName,
-			LabelCAPIRole: "control-plane",
+			LabelCAPIClusterName: clusterName,
+			LabelCAPIRole:        "control-plane",
 		}
 		apiSvc.Spec.Ports = []corev1.ServicePort{
 			{
@@ -111,7 +115,7 @@ func EnsureExternalAccessServices(
 		return nil, fmt.Errorf("failed to ensure API service: %w", err)
 	}
 
-	ips := &ServiceIPs{
+	dnsConfig := &ServiceDNSConfig{
 		APIClusterIP: apiSvc.Spec.ClusterIP,
 	}
 
@@ -128,9 +132,13 @@ func EnsureExternalAccessServices(
 			LabelCAPIClusterName: clusterName,
 		}
 		ingressSvc.Spec.Type = corev1.ServiceTypeClusterIP
-		ingressSvc.Spec.Selector = map[string]string{
-			LabelCAPIClusterName:    clusterName,
-			LabelCAPIRole: "control-plane",
+		if IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
+			ingressSvc.Spec.Selector = nil
+		} else {
+			ingressSvc.Spec.Selector = map[string]string{
+				LabelCAPIClusterName: clusterName,
+				LabelCAPIRole:        "control-plane",
+			}
 		}
 		ingressSvc.Spec.Ports = []corev1.ServicePort{
 			{
@@ -153,9 +161,110 @@ func EnsureExternalAccessServices(
 	}); err != nil {
 		return nil, fmt.Errorf("failed to ensure Ingress service: %w", err)
 	}
-	ips.IngressClusterIP = ingressSvc.Spec.ClusterIP
+	return dnsConfig, nil
+}
 
-	return ips, nil
+// EnsureIngressServiceEndpoints publishes only the infra VM IPs that host
+// ready default tenant ingress routers. The Service intentionally has no
+// selector: a virt-launcher pod being ready does not mean the guest node runs
+// a router.
+func EnsureIngressServiceEndpoints(
+	ctx context.Context,
+	c client.Client,
+	tenantClient client.Reader,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	clusterName string,
+	namespace string,
+) error {
+	if !IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
+		return nil
+	}
+
+	routerPods := &corev1.PodList{}
+	if err := tenantClient.List(ctx, routerPods,
+		client.InNamespace(tenantIngressNamespace),
+		client.MatchingLabels{defaultRouterLabel: "default"},
+	); err != nil {
+		return fmt.Errorf("failed to list tenant ingress routers: %w", err)
+	}
+
+	nodeIPs := make(map[string]string)
+	nodes := &corev1.NodeList{}
+	if err := tenantClient.List(ctx, nodes); err != nil {
+		return fmt.Errorf("failed to list tenant nodes: %w", err)
+	}
+	for i := range nodes.Items {
+		for _, address := range nodes.Items[i].Status.Addresses {
+			if address.Type == corev1.NodeInternalIP && address.Address != "" {
+				nodeIPs[nodes.Items[i].Name] = address.Address
+				break
+			}
+		}
+	}
+
+	addresses := make([]corev1.EndpointAddress, 0, len(routerPods.Items))
+	seenIPs := make(map[string]struct{}, len(routerPods.Items))
+	for i := range routerPods.Items {
+		routerPod := &routerPods.Items[i]
+		if !isPodReady(routerPod) || routerPod.Spec.NodeName == "" {
+			continue
+		}
+		ip, found := nodeIPs[routerPod.Spec.NodeName]
+		if !found || ip == "" {
+			continue
+		}
+		if _, seen := seenIPs[ip]; seen {
+			continue
+		}
+		seenIPs[ip] = struct{}{}
+		addresses = append(addresses, corev1.EndpointAddress{IP: ip})
+	}
+
+	//nolint:staticcheck // OpenShift restricted-endpoint admission applies to core Endpoints.
+	endpoints := &corev1.Endpoints{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterName + IngressServiceNameSuffix,
+			Namespace: namespace,
+		},
+	}
+	if _, err := controllerutil.CreateOrUpdate(ctx, c, endpoints, func() error {
+		endpoints.Labels = map[string]string{
+			LabelApp:             clusterName + "-ingress",
+			LabelCAPIClusterName: clusterName,
+		}
+		if len(addresses) == 0 {
+			endpoints.Subsets = nil
+		} else {
+			//nolint:staticcheck // OpenShift restricted-endpoint admission applies to core Endpoints.
+			endpoints.Subsets = []corev1.EndpointSubset{{
+				Addresses: addresses,
+				Ports: []corev1.EndpointPort{
+					{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP},
+					{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP},
+				},
+			}}
+		}
+		if endpoints.Namespace == oacp.Namespace {
+			return controllerutil.SetOwnerReference(oacp, endpoints, c.Scheme())
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to ensure ingress Endpoints: %w", err)
+	}
+
+	return nil
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	if pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 // GetServiceClusterIP returns the ClusterIP of a named Service, or empty string if not found.

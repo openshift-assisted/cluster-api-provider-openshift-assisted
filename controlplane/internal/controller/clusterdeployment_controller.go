@@ -47,6 +47,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/clientcmd"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	capiutil "sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/conditions"
@@ -186,6 +187,8 @@ func (r *ClusterDeploymentReconciler) ignitionCASecretToClusterDeployments(
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=endpoints,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=endpoints/restricted,verbs=create
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
@@ -284,12 +287,15 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 
-	// Requeue periodically during installation to update the DNS proxy apps zone
-	// with virt-launcher pod IPs once VMs are running.
+	// Requeue frequently during installation so the DNS proxy switches from the
+	// bootstrap IP to the API service once the tenant kubeconfig is available.
+	// After installation, reconcile slowly to keep the ingress Service selector
+	// and hub router CNAME current.
 	if isKubeVirtInfra(cluster) &&
-		kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs) &&
-		!conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)) {
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs) {
+		return kubeVirtDNSRequeue(
+			conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)),
+		), nil
 	}
 
 	if !aciResult.IsZero() {
@@ -297,6 +303,13 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func kubeVirtDNSRequeue(kubeconfigAvailable bool) ctrl.Result {
+	if !kubeconfigAvailable {
+		return ctrl.Result{RequeueAfter: 30 * time.Second}
+	}
+	return ctrl.Result{RequeueAfter: 5 * time.Minute}
 }
 
 // reconcileKubeVirtInfra handles all KubeVirt-specific infrastructure setup:
@@ -316,11 +329,13 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 		return result, err
 	}
 
-	serviceIPs, err := kubevirt.EnsureExternalAccessServices(ctx, infraResult.Client, acp, clusterDeployment.Spec.ClusterName, infraNamespace)
+	serviceDNSConfig, err := kubevirt.EnsureExternalAccessServices(ctx, infraResult.Client, acp, clusterDeployment.Spec.ClusterName, infraNamespace)
 	if err != nil {
 		log.Error(err, "failed to create external access services")
 		return ctrl.Result{}, err
 	}
+
+	manifestDNSConfig := r.reconcileDNSProxy(ctx, acp, infraResult, clusterDeployment, serviceDNSConfig, infraNamespace)
 
 	if err := kubevirt.EnsureIngressControllerWildcardPolicy(ctx, infraResult.Client); err != nil {
 		log.V(1).Info("could not ensure IngressController wildcard policy (may require cluster-admin, assuming pre-configured)", "error", err)
@@ -330,7 +345,25 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 		return ctrl.Result{}, err
 	}
 
-	manifestDNSIPs := r.reconcileDNSProxy(ctx, acp, infraResult, clusterDeployment, serviceIPs, infraNamespace)
+	if conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)) &&
+		kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs) {
+		tenantClient, err := r.getWorkloadClient(ctx, clusterDeployment.Spec.ClusterName, acp.Namespace)
+		if err != nil {
+			log.Error(err, "failed to create tenant client for ingress endpoints")
+			return ctrl.Result{}, err
+		}
+		if err := kubevirt.EnsureIngressServiceEndpoints(
+			ctx,
+			infraResult.Client,
+			tenantClient,
+			acp,
+			clusterDeployment.Spec.ClusterName,
+			infraNamespace,
+		); err != nil {
+			log.Error(err, "failed to ensure tenant router ingress endpoints")
+			return ctrl.Result{}, err
+		}
+	}
 
 	pullSecretData := []byte{}
 	if acp.Spec.Config.PullSecretRef != nil {
@@ -355,7 +388,7 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 
 	infraCoreDNSIP := kubevirt.GetInfraCoreDNSIP(ctx, infraResult.Client)
 
-	if _, err := kubevirt.EnsureKubeVirtManifests(ctx, r.Client, acp, infraNamespace, manifestDNSIPs, oseCliImage, releaseImageWithDigest, pullSecretData, &containers.RemoteImageRepository{}, infraCoreDNSIP); err != nil {
+	if _, err := kubevirt.EnsureKubeVirtManifests(ctx, r.Client, acp, infraNamespace, manifestDNSConfig, oseCliImage, releaseImageWithDigest, pullSecretData, &containers.RemoteImageRepository{}, infraCoreDNSIP); err != nil {
 		log.Error(err, "failed to create KubeVirt platform manifests")
 		return ctrl.Result{}, err
 	}
@@ -407,25 +440,28 @@ func (r *ClusterDeploymentReconciler) ensureGoldenPVC(
 }
 
 // reconcileDNSProxy sets up DNS proxy for pod-networking topologies and returns
-// the ServiceIPs to use for manifest generation. For bridge networking, returns
-// the service IPs unchanged.
+// the ServiceDNSConfig to use for manifest generation. For bridge networking,
+// returns the service DNS configuration unchanged.
 func (r *ClusterDeploymentReconciler) reconcileDNSProxy(
 	ctx context.Context,
 	acp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
 	infraResult *kubevirt.InfraClientResult,
 	clusterDeployment *hivev1.ClusterDeployment,
-	serviceIPs *kubevirt.ServiceIPs,
+	serviceDNSConfig *kubevirt.ServiceDNSConfig,
 	infraNamespace string,
-) *kubevirt.ServiceIPs {
+) *kubevirt.ServiceDNSConfig {
 	log := ctrl.LoggerFrom(ctx)
 	needsDNSProxy := kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs)
 	if !needsDNSProxy {
 		log.Info("VIPs configured, skipping pod-networking setup (bridge networking)")
-		return serviceIPs
+		return serviceDNSConfig
 	}
 
 	kubeconfigAvailable := conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition))
-	manifestDNSIPs := serviceIPs
+	if serviceDNSConfig == nil {
+		serviceDNSConfig = &kubevirt.ServiceDNSConfig{}
+	}
+	manifestDNSConfig := serviceDNSConfig
 
 	if !kubeconfigAvailable {
 		bootstrapIP, bErr := kubevirt.GetBootstrapPodIP(ctx, infraResult.Client, clusterDeployment.Spec.ClusterName, infraNamespace)
@@ -433,24 +469,25 @@ func (r *ClusterDeploymentReconciler) reconcileDNSProxy(
 			log.V(1).Info("could not resolve bootstrap pod IP, falling back to service ClusterIP", "error", bErr)
 		} else if bootstrapIP != "" {
 			log.Info("using bootstrap pod IP for DNS resolution during installation", "bootstrapIP", bootstrapIP)
-			manifestDNSIPs = &kubevirt.ServiceIPs{APIClusterIP: bootstrapIP}
-			if serviceIPs != nil {
-				manifestDNSIPs.IngressClusterIP = serviceIPs.IngressClusterIP
-			}
+			manifestDNSConfig = &kubevirt.ServiceDNSConfig{APIClusterIP: bootstrapIP}
 		}
 	} else {
 		log.V(1).Info("kubeconfig available, using service ClusterIP for DNS")
 	}
 
-	routerIPs, _ := kubevirt.GetRouterNodeIPs(ctx, infraResult.Client, clusterDeployment.Spec.ClusterName, infraNamespace)
-
-	apiIP := ""
-	if manifestDNSIPs != nil {
-		apiIP = manifestDNSIPs.APIClusterIP
+	routerCNAME, err := kubevirt.GetHubRouterCanonicalHostname(ctx, infraResult.Client)
+	if err != nil {
+		log.V(1).Info("could not read hub router canonical hostname", "error", err)
 	}
+	if routerCNAME == "" {
+		routerCNAME = kubevirt.GetDNSProxyIngressCNAME(ctx, infraResult.Client, infraNamespace)
+	}
+	manifestDNSConfig.IngressCNAME = routerCNAME
+
+	apiIP := manifestDNSConfig.APIClusterIP
 	dnsConfig := &kubevirt.DNSProxyConfig{
-		APIIP:      apiIP,
-		IngressIPs: routerIPs,
+		APIIP:        apiIP,
+		IngressCNAME: routerCNAME,
 	}
 	if err := kubevirt.EnsureDNSProxy(ctx, infraResult.Client, acp, dnsConfig, infraNamespace); err != nil {
 		log.V(1).Info("could not ensure DNS proxy (best-effort)", "error", err)
@@ -475,11 +512,33 @@ func (r *ClusterDeploymentReconciler) reconcileDNSProxy(
 		}
 	}
 
-	if len(routerIPs) == 0 && !kubeconfigAvailable {
-		log.V(1).Info("DNS proxy apps zone has no ingress IPs yet, will update on next reconcile")
+	if routerCNAME == "" {
+		log.V(1).Info("DNS proxy apps zone has no hub router CNAME yet, will update on next reconcile")
 	}
 
-	return manifestDNSIPs
+	return manifestDNSConfig
+}
+
+func (r *ClusterDeploymentReconciler) getWorkloadClient(
+	ctx context.Context,
+	clusterName string,
+	namespace string,
+) (client.Client, error) {
+	kubeconfig, err := util.GetWorkloadKubeconfig(ctx, r.Client, clusterName, namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	restConfig, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse tenant kubeconfig: %w", err)
+	}
+	restConfig.Timeout = 10 * time.Second
+	tenantClient, err := client.New(restConfig, client.Options{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create tenant client: %w", err)
+	}
+	return tenantClient, nil
 }
 
 func (r *ClusterDeploymentReconciler) ensureAgentClusterInstall(

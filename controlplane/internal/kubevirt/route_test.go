@@ -18,6 +18,7 @@ import (
 )
 
 var routeGVK = schema.GroupVersionKind{Group: "route.openshift.io", Version: "v1", Kind: "Route"}
+var ingressControllerGVK = schema.GroupVersionKind{Group: "operator.openshift.io", Version: "v1", Kind: "IngressController"}
 
 var _ = Describe("EnsureExternalRoutes", func() {
 	var (
@@ -41,6 +42,16 @@ var _ = Describe("EnsureExternalRoutes", func() {
 			return nil
 		})
 		utilruntime.Must(routeSchemeBuilder.AddToScheme(scheme))
+
+		ingressControllerSchemeBuilder := runtime.NewSchemeBuilder(func(s *runtime.Scheme) error {
+			s.AddKnownTypeWithName(ingressControllerGVK, &unstructured.Unstructured{})
+			s.AddKnownTypeWithName(
+				schema.GroupVersionKind{Group: "operator.openshift.io", Version: "v1", Kind: "IngressControllerList"},
+				&unstructured.UnstructuredList{},
+			)
+			return nil
+		})
+		utilruntime.Must(ingressControllerSchemeBuilder.AddToScheme(scheme))
 
 		oacp = &controlplanev1alpha3.OpenshiftAssistedControlPlane{
 			ObjectMeta: metav1.ObjectMeta{
@@ -115,3 +126,61 @@ var _ = Describe("EnsureExternalRoutes", func() {
 		Expect(err).NotTo(HaveOccurred())
 	})
 })
+
+var _ = Describe("GetHubRouterCanonicalHostname", func() {
+	It("returns the default router hostname from the IngressController domain", func() {
+		scheme := runtime.NewScheme()
+		ingressControllerTestScheme(scheme)
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			ingressControllerWithDomain("apps.mgmt.example.com"),
+		).Build()
+
+		hostname, err := kubevirt.GetHubRouterCanonicalHostname(context.Background(), fakeClient)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hostname).To(Equal("router-default.apps.mgmt.example.com."))
+	})
+
+	It("normalizes an absolute IngressController domain", func() {
+		scheme := runtime.NewScheme()
+		ingressControllerTestScheme(scheme)
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			ingressControllerWithDomain("apps.mgmt.example.com."),
+		).Build()
+
+		hostname, err := kubevirt.GetHubRouterCanonicalHostname(context.Background(), fakeClient)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hostname).To(Equal("router-default.apps.mgmt.example.com."))
+	})
+
+	It("returns an empty hostname before the IngressController reports a domain", func() {
+		scheme := runtime.NewScheme()
+		ingressControllerTestScheme(scheme)
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			ingressControllerWithDomain(""),
+		).Build()
+
+		hostname, err := kubevirt.GetHubRouterCanonicalHostname(context.Background(), fakeClient)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hostname).To(BeEmpty())
+	})
+})
+
+func ingressControllerTestScheme(scheme *runtime.Scheme) {
+	scheme.AddKnownTypeWithName(ingressControllerGVK, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: "operator.openshift.io", Version: "v1", Kind: "IngressControllerList"},
+		&unstructured.UnstructuredList{},
+	)
+}
+
+func ingressControllerWithDomain(domain string) *unstructured.Unstructured {
+	ingressController := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"status": map[string]interface{}{"domain": domain},
+		},
+	}
+	ingressController.SetGroupVersionKind(ingressControllerGVK)
+	ingressController.SetName("default")
+	ingressController.SetNamespace("openshift-ingress-operator")
+	return ingressController
+}

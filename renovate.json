@@ -10,6 +10,7 @@
         "backplane-2.17",
         "backplane-2.9",
         "backplane-5.0",
+        "backplane-5.1",
         "master"
     ],
     "prHourlyLimit": 0,
@@ -55,6 +56,7 @@
                 "backplane-2.17",
                 "backplane-2.9",
                 "backplane-5.0",
+                "backplane-5.1",
                 "master"
             ]
         },
@@ -76,8 +78,12 @@
                 "ubi"
             ],
             "postUpgradeTasks": {
-                "commands": ["cd rpm-prefetching && rpm-lockfile-prototype rpms.in.yaml"],
-                "fileFilters": ["rpm-prefetching/rpms.lock.yaml"],
+                "commands": [
+                    "cd rpm-prefetching && rpm-lockfile-prototype rpms.in.yaml"
+                ],
+                "fileFilters": [
+                    "rpm-prefetching/rpms.lock.yaml"
+                ],
                 "executionMode": "update"
             },
             "baseBranchPatterns": [
@@ -86,6 +92,7 @@
                 "backplane-2.17",
                 "backplane-2.9",
                 "backplane-5.0",
+                "backplane-5.1",
                 "master"
             ]
         },

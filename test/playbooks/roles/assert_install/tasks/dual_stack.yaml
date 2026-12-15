@@ -160,7 +160,9 @@
       block:
         - name: Create a temporary selectorless dual-stack Service
           ansible.builtin.shell: |
-            cat <<'YAML' | NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} -n default create -f - -o json
+            set -o pipefail
+            cat <<'YAML' | NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+              -n default create -f - -o json
             apiVersion: v1
             kind: Service
             metadata:
@@ -191,7 +193,9 @@
       always:
         - name: Delete the temporary probe Service
           ansible.builtin.shell: |
-            name=$(printf '%s' {{ probe_service.stdout | default('{}') | quote }} | python3 -c 'import json, sys; print(json.load(sys.stdin).get("metadata", {}).get("name", ""))' 2>/dev/null || true)
+            set -o pipefail
+            name=$(printf '%s' {{ probe_service.stdout | default('{}') | quote }} | \
+              python3 -c 'import json, sys; print(json.load(sys.stdin).get("metadata", {}).get("name", ""))' 2>/dev/null || true)
             if [ -n "${name}" ]; then
               NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
                 -n default delete service "${name}" --ignore-not-found

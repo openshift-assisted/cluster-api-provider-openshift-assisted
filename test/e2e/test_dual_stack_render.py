@@ -222,8 +222,6 @@ class TestLibvirtRender(unittest.TestCase):
                     self.assertIn(f'server={dns}', options)
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 EXAMPLE = REPO_ROOT / 'examples' / 'multinode-example.yaml.j2'
 NMSTATE_TEMPLATE = (REPO_ROOT / 'test' / 'playbooks' / 'roles' /
@@ -436,3 +434,6 @@ class TestInstallerRender(unittest.TestCase):
         self.assertEqual(
             render_nmstate(7)['spec']['config']['interfaces'][0]['ipv6']['address'][0]['ip'],
             'fd42:ca90:a::107')
+
+if __name__ == '__main__':
+    unittest.main()

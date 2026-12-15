@@ -79,6 +79,7 @@ ANSIBLE_HOME=/tmp/.ansible ANSIBLE_LOCAL_TEMP=/tmp/.ansible.tmp XDG_CACHE_HOME=/
 |---|---|---|
 | `CLUSTER_TOPOLOGY` | `multinode` | `multinode`, `sno`, `multinode-okd`, or `sno-okd` |
 | `NUMBER_OF_NODES` | `7` | Number of emulated BMH nodes |
+| `CLUSTER_IP_FAMILY` | `ipv4` | `ipv4`, or `dual-stack` (workload IPv4-primary/IPv6-secondary; multinode OCP only, 5-7 nodes) |
 | `CAPI_VERSION` | `v1.11.3` | Cluster API version |
 | `CAPM3_VERSION` | `v1.11.2` | CAPM3 version |
 | `SKIP_BUILD` | `false` | Skip building provider images |
@@ -98,6 +99,14 @@ export CLUSTER_TOPOLOGY="sno"
 export NUMBER_OF_NODES="1"
 make e2e-test
 ```
+
+### Dual-stack workload (opt-in)
+
+```bash
+CLUSTER_IP_FAMILY=dual-stack CLUSTER_TOPOLOGY=multinode NUMBER_OF_NODES=7 make e2e-test
+```
+
+Provisioning stays IPv4; the workload cluster installs IPv4-primary/IPv6-secondary (ULA prefixes fd42:ca90:a::/64, fd42:ca90:b::/48, fd42:ca90:c::/112; static per-MAC NMStateConfigs, paired A/AAAA on the `bmh` bridge). Only `multinode` OCP with 5-7 nodes is supported; anything else fails the pre-flight before provisioning. Run the IPv4 baseline first and clean up between runs; never concurrent. `SKIP_CLUSTER` or a skipped dual-stack recap does not confirm dual-stack. See [test/playbooks/README.md](../../../test/playbooks/README.md#dual-stack-opt-in) for prerequisites, the address plan and what the run verifies.
 
 ### Re-run without rebuilding images
 

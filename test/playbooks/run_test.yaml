@@ -7,6 +7,9 @@
 #   SKIP_BUILD=true          - Skip building provider images
 #   SKIP_CAPI_INSTALL=true   - Skip CAPI/MCE component installation (dependencies still installed)
 #   SKIP_CLUSTER=true        - Skip cluster manifest application and assertions
+#   CLUSTER_IP_FAMILY=<ipv4|dual-stack> - IP family plan for the workload cluster
+#                              (default: ipv4). dual-stack is supported only with
+#                              CLUSTER_TOPOLOGY=multinode and 5-7 nodes.
 #
 # Examples:
 #   # Full test run (default)
@@ -29,7 +32,10 @@
 
 - name: Setup and run tests
   hosts: test_runner
+  vars_files:
+    - vars/dual_stack.yaml
   vars:
+    cluster_ip_family: "{{ lookup('ansible.builtin.env', 'CLUSTER_IP_FAMILY', default='ipv4') }}"
     cert_manager_version: v1.5.3
     remote_manifests_path: /tmp/manifests
     test_namespace: test-capi
@@ -83,6 +89,31 @@
     skip_cluster: "{{ lookup('ansible.builtin.env', 'SKIP_CLUSTER', default='false') | lower in ['true', '1', 'yes'] }}"
   environment:
     PATH: "{{ extra_paths | join(':') }}:{{ ansible_env.PATH }}"
+  pre_tasks:
+    - name: Validate CLUSTER_IP_FAMILY value
+      tags: [ip_family_preflight]
+      ansible.builtin.assert:
+        that:
+          - cluster_ip_family in ['ipv4', 'dual-stack']
+        fail_msg: >-
+          Unsupported CLUSTER_IP_FAMILY='{{ cluster_ip_family }}' with
+          CLUSTER_TOPOLOGY='{{ cluster_topology }}' and
+          NUMBER_OF_NODES='{{ number_of_nodes }}'.
+          Supported values: 'ipv4' (default) or 'dual-stack'
+          (dual-stack requires CLUSTER_TOPOLOGY=multinode and 5-7 nodes).
+    - name: Validate dual-stack topology and node count
+      tags: [ip_family_preflight]
+      ansible.builtin.assert:
+        that:
+          - cluster_ip_family != 'dual-stack' or cluster_topology == 'multinode'
+          - cluster_ip_family != 'dual-stack' or (number_of_nodes | string) is match('^[5-7]$')
+        fail_msg: >-
+          Unsupported CLUSTER_IP_FAMILY='dual-stack' with
+          CLUSTER_TOPOLOGY='{{ cluster_topology }}' and
+          NUMBER_OF_NODES='{{ number_of_nodes }}'.
+          dual-stack is supported only with CLUSTER_TOPOLOGY=multinode and
+          NUMBER_OF_NODES of 5, 6 or 7 (3 control-plane + 2 workers; extra
+          VMs are spares).
   roles:
     # Infrastructure setup (always runs)
     - system_dependencies

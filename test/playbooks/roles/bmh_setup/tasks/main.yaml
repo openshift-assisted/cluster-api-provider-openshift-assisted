@@ -62,6 +62,89 @@
   with_sequence: count="{{ number_of_nodes }}" format="%02x"
   changed_when: true
 
+- name: Set dual-stack check facts
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.set_fact:
+    dual_stack_v6_gateway_prefix: "{{ dual_stack_profile.gateways[1] }}/{{ dual_stack_profile.machine_cidrs[1].split('/')[1] }}"
+    dual_stack_v6_api_vip: "{{ dual_stack_profile.api_vips[1] }}"
+    dual_stack_api_v4: "{{ dual_stack_profile.api_vips[0] }}"
+    dual_stack_api_v6: "{{ dual_stack_profile.api_vips[1] }}"
+    dual_stack_ingress_v4: "{{ dual_stack_profile.ingress_vips[0] }}"
+    dual_stack_ingress_v6: "{{ dual_stack_profile.ingress_vips[1] }}"
+
+- name: Wait for the bmh IPv6 address to be non-tentative
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.command: ip -6 -o addr show dev bmh scope global
+  register: bmh_v6_addr
+  changed_when: false
+  retries: 30
+  delay: 2
+  until:
+    - bmh_v6_addr.stdout is search(dual_stack_v6_gateway_prefix)
+    - bmh_v6_addr.stdout is not search('tentative')
+    - bmh_v6_addr.stdout is not search('dadfailed')
+
+- name: Check the IPv6 route to the API VIP selects bmh
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.command: ip -6 route get {{ dual_stack_v6_api_vip }}
+  register: bmh_v6_route
+  changed_when: false
+  retries: 5
+  delay: 2
+  until: bmh_v6_route.stdout is search('dev bmh')
+
+# Once VMs exist the bridge has carrier, so IPv6 DAD can complete: verify the
+# bridge address is non-tentative and the API VIP route selects bmh, then
+# check both families answer DNS. The DNS check uses explicit
+# AF_INET/AF_INET6 (no AI_ADDRCONFIG) so a broken family cannot hide behind
+# the other.
+- name: Verify dual-stack DNS on the runner
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.shell: |
+    python3 <<'PYEOF'
+    import socket, sys
+
+    cluster_topology = "{{ cluster_topology }}"
+    expected_lb = "{{ lookup('file', '/tmp/loadbalancer_ip') | trim }}"
+    workload = {
+        'api.test-%s.lab.home' % cluster_topology: ({'{{ dual_stack_api_v4 }}'},
+                                                    {'{{ dual_stack_api_v6 }}'}),
+        'api-int.test-%s.lab.home' % cluster_topology: ({'{{ dual_stack_api_v4 }}'},
+                                                        {'{{ dual_stack_api_v6 }}'}),
+        'probe.apps.test-%s.lab.home' % cluster_topology: ({'{{ dual_stack_ingress_v4 }}'},
+                                                           {'{{ dual_stack_ingress_v6 }}'}),
+    }
+    failures = []
+
+    def addrs(name, family):
+        try:
+            return {info[4][0] for info in socket.getaddrinfo(name, None, family)}
+        except socket.gaierror as exc:
+            failures.append('%s: lookup failed: %s' % (name, exc))
+            return set()
+
+    for name, (want_v4, want_v6) in workload.items():
+        got_v4, got_v6 = addrs(name, socket.AF_INET), addrs(name, socket.AF_INET6)
+        if got_v4 != want_v4:
+            failures.append('%s A: want %s, got %s' % (name, sorted(want_v4), sorted(got_v4)))
+        if got_v6 != want_v6:
+            failures.append('%s AAAA: want %s, got %s' % (name, sorted(want_v6), sorted(got_v6)))
+
+    for fqdn in ('assisted-service.assisted-installer.com',
+                 'assisted-image.assisted-installer.com'):
+        got_v4 = addrs(fqdn, socket.AF_INET)
+        if got_v4 != {expected_lb}:
+            failures.append('%s A: want [%s], got %s' % (fqdn, expected_lb, sorted(got_v4)))
+
+    if failures:
+        for failure in failures:
+            print('FATAL: %s' % failure, file=sys.stderr)
+        sys.exit(1)
+    print('dual-stack DNS answers verified for %s' % ', '.join(sorted(workload)))
+    PYEOF
+  changed_when: false
+
+
 - name: Create test namespace
   kubernetes.core.k8s:
     api_version: v1

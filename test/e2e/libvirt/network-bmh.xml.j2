@@ -9,7 +9,12 @@
   <mac address='52:54:00:fb:8a:5f'/>
   <ip address='192.168.222.1' netmask='255.255.255.0'>
     <dhcp>
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+      <range start='192.168.222.2' end='192.168.222.39'/>
+      <range start='192.168.222.42' end='192.168.222.254'/>
+{% else %}
       <range start='192.168.222.2' end='192.168.222.254'/>
+{% endif %}
       <host mac='00:60:2f:31:81:00' name='okd-0' ip='192.168.222.30'/>
       <host mac='00:60:2f:31:81:01' name='okd-1' ip='192.168.222.31'/>
       <host mac='00:60:2f:31:81:02' name='okd-2' ip='192.168.222.32'/>
@@ -22,6 +27,9 @@
       <host mac='00:60:2f:31:81:09' name='okd-9' ip='192.168.222.39'/>
     </dhcp>
   </ip>
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+  <ip family='ipv6' address='{{ dual_stack_profile.gateways[1] }}' prefix='{{ dual_stack_profile.machine_cidrs[1].split("/")[1] }}'/>
+{% endif %}
   <dnsmasq:options>
     <dnsmasq:option value='local=/lab.home/'/>
 {% if 'sno' in cluster_topology %}
@@ -33,6 +41,11 @@
     <dnsmasq:option value='address=/api.test-{{ cluster_topology }}.lab.home/192.168.222.40'/>
     <dnsmasq:option value='address=/api-int.test-{{ cluster_topology }}.lab.home/192.168.222.40'/>
     <dnsmasq:option value='address=/.apps.test-{{ cluster_topology }}.lab.home/192.168.222.41'/>
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+    <dnsmasq:option value='address=/api.test-{{ cluster_topology }}.lab.home/{{ dual_stack_profile.api_vips[1] }}'/>
+    <dnsmasq:option value='address=/api-int.test-{{ cluster_topology }}.lab.home/{{ dual_stack_profile.api_vips[1] }}'/>
+    <dnsmasq:option value='address=/.apps.test-{{ cluster_topology }}.lab.home/{{ dual_stack_profile.ingress_vips[1] }}'/>
+{% endif %}
 {% endif %}
     <dnsmasq:option value='address=/assisted-service.assisted-installer.com/{{ loadbalancer_ip }}'/>
     <dnsmasq:option value='address=/assisted-image.assisted-installer.com/{{ loadbalancer_ip }}'/>

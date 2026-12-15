@@ -1,0 +1,211 @@
+---
+# Opt-in dual-stack (CLUSTER_IP_FAMILY=dual-stack) verification for the
+# workload cluster. Included from main.yaml with dual_stack_phase=aci|workload.
+# Every check here fails the role on mismatch; there is no warn-and-continue.
+
+- name: Dual-stack ACI verification
+  when: dual_stack_phase == 'aci'
+  block:
+    # As soon as the ACI exists: poll a fresh object per attempt until
+    # CAPOA has reconciled the dual-stack networking into it.
+    - name: Wait for the ACI to carry the dual-stack configuration
+      ansible.builtin.shell: |
+        set -o pipefail
+        kubectl -n {{ test_namespace }} get agentclusterinstalls.extensions.hive.openshift.io {{ cluster_name }} -o json |
+          python3 {{ src_dir }}/test/e2e/verify_dual_stack.py aci --profile-json {{ dual_stack_profile | to_json | quote }}
+      register: aci_dual_stack
+      changed_when: false
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ medium_delay | int }}"
+      until: aci_dual_stack.rc == 0
+      environment:
+        NO_PROXY: '*'
+        no_proxy: '*'
+  rescue:
+    - name: Dump dual-stack discovery diagnostics for agents bound to this cluster
+      ansible.builtin.shell: |
+        set -o pipefail
+        kubectl -n {{ test_namespace }} get agents.agent-install.openshift.io -o json |
+          CLUSTER_NAME={{ cluster_name | quote }} python3 -c '
+        import json, os, sys
+
+        name = os.environ["CLUSTER_NAME"]
+        doc = json.load(sys.stdin)
+        bound = [
+            agent for agent in doc.get("items", [])
+            if (agent.get("spec", {}).get("clusterDeploymentName") or {}).get("name") == name
+        ]
+        if not bound:
+            print("diagnostics: no Agents are bound to cluster %s yet" % name)
+            sys.exit(0)
+        for agent in bound:
+            agent_name = agent.get("metadata", {}).get("name")
+            interfaces = (agent.get("status", {}).get("inventory") or {}).get("interfaces") or []
+            for iface in interfaces:
+                print("agent=%s mac=%s ipV4Addresses=%s ipV6Addresses=%s" % (
+                    agent_name,
+                    iface.get("macAddress"),
+                    iface.get("ipV4Addresses"),
+                    iface.get("ipV6Addresses")))
+            for condition in (agent.get("status", {}).get("conditions") or []):
+                print("agent=%s condition=%s status=%s reason=%s message=%s" % (
+                    agent_name,
+                    condition.get("type"),
+                    condition.get("status"),
+                    condition.get("reason"),
+                    condition.get("message")))
+        '
+      register: agent_diagnostics
+      changed_when: false
+      failed_when: false
+      environment:
+        NO_PROXY: '*'
+        no_proxy: '*'
+
+    - name: Show the Agent diagnostics
+      ansible.builtin.debug:
+        var: agent_diagnostics.stdout_lines
+      when: agent_diagnostics.stdout_lines is defined
+
+    - name: Fail after dumping diagnostics
+      ansible.builtin.fail:
+        msg: >-
+          The AgentClusterInstall for {{ cluster_name }} does not report the dual-stack
+          configuration (machineNetwork, clusterNetwork CIDRs with hostPrefix 23/64,
+          serviceNetwork, OVNKubernetes, apiVIPs/ingressVIPs) after
+          {{ medium_retries }} attempts. See the Agent diagnostics above: an Agent bound
+          to the cluster without ipV6Addresses on MAC 00:60:2f:31:81:NN usually means the
+          InfraEnv NMStateConfig was not selected, or the host failed DAD; an unbound BMH
+          is expected and is not a discovered node.
+
+- name: Dual-stack workload verification
+  when: dual_stack_phase == 'workload'
+  block:
+    - name: Wait for the workload kubeconfig secret on the management cluster
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        name: "{{ cluster_name }}-kubeconfig"
+        namespace: "{{ test_namespace }}"
+      register: workload_kubeconfig
+      until: >-
+        workload_kubeconfig.resources is defined and
+        workload_kubeconfig.resources | length > 0
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ medium_delay | int }}"
+      no_log: true
+
+    - name: Write the workload kubeconfig to a temporary file
+      ansible.builtin.tempfile:
+        state: file
+        suffix: -workload-kubeconfig
+      register: workload_kubeconfig_file
+      no_log: true
+
+    - name: Decode the workload kubeconfig into the temporary file
+      ansible.builtin.copy:
+        dest: "{{ workload_kubeconfig_file.path }}"
+        content: "{{ workload_kubeconfig.resources[0].data.value | b64decode }}"
+        mode: '0600'
+      no_log: true
+
+    - name: Verify the workload API responds on both families
+      ansible.builtin.shell: |
+        set -e
+        for endpoint in '{{ dual_stack_profile.api_vips[0] }}' '[{{ dual_stack_profile.api_vips[1] }}]'; do
+          body=$(NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+            --server="https://${endpoint}:6443" \
+            --tls-server-name=api.{{ cluster_name }}.lab.home \
+            --request-timeout=10s get --raw=/readyz)
+          if [ "${body}" != "ok" ]; then
+            echo "endpoint ${endpoint} returned unexpected /readyz body: '${body}'" >&2
+            exit 1
+          fi
+          echo "endpoint ${endpoint}: ok"
+        done
+      register: readyz_verify
+      changed_when: false
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ medium_delay | int }}"
+      until: readyz_verify.rc == 0
+      environment:
+        NO_PROXY: '*'
+        no_proxy: '*'
+
+    - name: Verify the workload network configuration
+      ansible.builtin.shell: |
+        set -o pipefail
+        NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+          get network.config.openshift.io cluster -o json |
+          python3 {{ src_dir }}/test/e2e/verify_dual_stack.py network --profile-json {{ dual_stack_profile | to_json | quote }}
+      register: network_verify
+      changed_when: false
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ medium_delay | int }}"
+      until: network_verify.rc == 0
+
+    - name: Wait for all workload nodes Ready and verify dual-stack addresses
+      ansible.builtin.shell: |
+        set -o pipefail
+        NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+          get nodes -o json |
+          python3 {{ src_dir }}/test/e2e/verify_dual_stack.py nodes --profile-json {{ dual_stack_profile | to_json | quote }}
+      register: nodes_verify
+      changed_when: false
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ high_delay | int }}"
+      until: nodes_verify.rc == 0
+
+    - name: Probe dual-stack Service allocation
+      block:
+        - name: Create a temporary selectorless dual-stack Service
+          ansible.builtin.shell: |
+            cat <<'YAML' | NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} -n default create -f - -o json
+            apiVersion: v1
+            kind: Service
+            metadata:
+              generateName: capoa-e2e-dual-
+              labels:
+                capoa-e2e-dual-probe: 'true'
+            spec:
+              ipFamilyPolicy: RequireDualStack
+              ipFamilies:
+                - IPv4
+                - IPv6
+              ports:
+                - port: 80
+                  protocol: TCP
+            YAML
+          register: probe_service
+          changed_when: true
+
+        - name: Read back the allocated Service and verify it is dual-stack
+          ansible.builtin.shell: |
+            set -o pipefail
+            name=$(printf '%s' {{ probe_service.stdout | quote }} | python3 -c 'import json, sys; print(json.load(sys.stdin)["metadata"]["name"])')
+            NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+              -n default get service "${name}" -o json |
+              python3 {{ src_dir }}/test/e2e/verify_dual_stack.py service --profile-json {{ dual_stack_profile | to_json | quote }}
+          register: service_verify
+          changed_when: false
+      always:
+        - name: Delete the temporary probe Service
+          ansible.builtin.shell: |
+            name=$(printf '%s' {{ probe_service.stdout | default('{}') | quote }} | python3 -c 'import json, sys; print(json.load(sys.stdin).get("metadata", {}).get("name", ""))' 2>/dev/null || true)
+            if [ -n "${name}" ]; then
+              NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+                -n default delete service "${name}" --ignore-not-found
+            else
+              echo "WARN: probe Service name could not be parsed; deleting only leftover capoa-e2e-dual-probe=true services" >&2
+              NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+                -n default delete service -l capoa-e2e-dual-probe=true --ignore-not-found || true
+            fi
+          changed_when: false
+          failed_when: false
+  always:
+    - name: Remove the workload kubeconfig from the runner
+      ansible.builtin.file:
+        path: "{{ workload_kubeconfig_file.path }}"
+        state: absent
+      when: workload_kubeconfig_file is defined
+      no_log: true

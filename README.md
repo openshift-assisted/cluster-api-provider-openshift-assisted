@@ -253,6 +253,19 @@ export CLUSTER_TOPOLOGY="multinode-okd"
 export CLUSTER_TOPOLOGY="sno-okd"
 ```
 
+#### Dual-Stack (opt-in)
+
+`make e2e-test` can install the multinode workload cluster IPv4-primary/IPv6-secondary while the provisioning path stays IPv4:
+
+```sh
+CLUSTER_IP_FAMILY=dual-stack CLUSTER_TOPOLOGY=multinode NUMBER_OF_NODES=7 make e2e-test
+```
+
+- `CLUSTER_IP_FAMILY` defaults to `ipv4` (unchanged default install); `dual-stack` is supported only with `CLUSTER_TOPOLOGY=multinode` and 5-7 nodes, and is rejected early for anything else.
+- The workload cluster gets both machine (`fd42:ca90:a::/64`) and pod/service networks over an isolated ULA plan (no public IPv6, no NAT66); per-node addresses are static via per-MAC NMStateConfigs; API/ingress get paired A/AAAA DNS on the `bmh` bridge and VIP failover is done by OpenShift.
+- Requires a disposable IPv6-enabled libvirt host; each guest uses 8 vCPU/16 GiB/120 GiB sparse disk. See [Dual-Stack (opt-in)](test/playbooks/README.md#dual-stack-opt-in) for prerequisites, the full address plan, the exact commands and what the run asserts.
+- `SKIP_CLUSTER`, a syntax/render pass or a `failed=0` recap with the dual-stack asserts skipped does **not** confirm dual-stack; only a run with the dual-stack assertions green does.
+
 #### Skipping Phases
 
 ```sh

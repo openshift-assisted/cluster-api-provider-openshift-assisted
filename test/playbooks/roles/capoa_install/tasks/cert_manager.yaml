@@ -1,0 +1,73 @@
+---
+- name: Check if cert-manager CRDs are already installed
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - get
+      - crd
+      - certificates.cert-manager.io
+  register: cert_manager_crd_check
+  failed_when: false
+  changed_when: false
+
+- name: Install cert-manager
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - apply
+      - -f
+      - "https://github.com/cert-manager/cert-manager/releases/download/{{ cert_manager_version }}/cert-manager.yaml"
+  register: cert_manager_install
+  changed_when: cert_manager_install.rc == 0
+  when: cert_manager_crd_check.rc != 0
+
+- name: Wait for the cert-manager controller
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: cert-manager
+    namespace: cert-manager
+  register: cert_manager_deployment
+  until: >-
+    cert_manager_deployment.resources | default([]) | length == 1 and
+    (cert_manager_deployment.resources | default([]))[0].status.conditions | default([]) |
+    selectattr('type', 'equalto', 'Available') |
+    selectattr('status', 'equalto', 'True') |
+    list | length > 0
+  retries: "{{ medium_retries | int }}"
+  delay: "{{ medium_delay | int }}"
+  when: cert_manager_crd_check.rc != 0
+
+- name: Wait for the cert-manager cainjector
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: cert-manager-cainjector
+    namespace: cert-manager
+  register: cert_manager_cainjector
+  until: >-
+    cert_manager_cainjector.resources | default([]) | length == 1 and
+    (cert_manager_cainjector.resources | default([]))[0].status.conditions | default([]) |
+    selectattr('type', 'equalto', 'Available') |
+    selectattr('status', 'equalto', 'True') |
+    list | length > 0
+  retries: "{{ medium_retries | int }}"
+  delay: "{{ medium_delay | int }}"
+  when: cert_manager_crd_check.rc != 0
+
+- name: Wait for the cert-manager webhook
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: cert-manager-webhook
+    namespace: cert-manager
+  register: cert_manager_webhook
+  until: >-
+    cert_manager_webhook.resources | default([]) | length == 1 and
+    (cert_manager_webhook.resources | default([]))[0].status.conditions | default([]) |
+    selectattr('type', 'equalto', 'Available') |
+    selectattr('status', 'equalto', 'True') |
+    list | length > 0
+  retries: "{{ medium_retries | int }}"
+  delay: "{{ medium_delay | int }}"
+  when: cert_manager_crd_check.rc != 0

@@ -166,6 +166,18 @@
   retries: "{{ medium_retries | int }}"
   delay: "{{ medium_delay | int }}"
 
+- name: Ensure cert-manager is available
+  ansible.builtin.include_tasks: cert_manager.yaml
+
+- name: Pre-apply CAPI CRDs with server-side apply to establish field ownership
+  ansible.builtin.shell: |
+    set -o pipefail
+    {{ clusterctl_path }} generate provider \
+      --core cluster-api:{{ capi_version }} \
+      --config /tmp/clusterctl.yaml | \
+      kubectl apply --server-side --force-conflicts -f -
+  changed_when: true
+
 - name: Initialize CAPI and CAPK
   ansible.builtin.command:
     argv:

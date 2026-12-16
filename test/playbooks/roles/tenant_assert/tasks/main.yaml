@@ -1,4 +1,40 @@
 ---
+- name: Monitor AgentClusterInstall for early failure
+  ansible.builtin.shell: |
+    set -euo pipefail
+    STATE=$(kubectl get agentclusterinstall "{{ assert_cluster_name }}" \
+      -n "{{ assert_namespace }}" \
+      -o jsonpath='{.status.debugInfo.state}' 2>/dev/null || true)
+    case "$STATE" in
+      error|failed)
+        INFO=$(kubectl get agentclusterinstall "{{ assert_cluster_name }}" \
+          -n "{{ assert_namespace }}" \
+          -o jsonpath='{.status.debugInfo.stateInfo}' 2>/dev/null || true)
+        echo "FATAL: AgentClusterInstall entered '$STATE' state: $INFO"
+        exit 1
+        ;;
+      installed|adding-hosts)
+        echo "AgentClusterInstall completed: $STATE"
+        exit 0
+        ;;
+      *)
+        echo "AgentClusterInstall state: ${STATE:-pending} - still in progress"
+        exit 2
+        ;;
+    esac
+  register: aci_early_check
+  changed_when: false
+  failed_when: aci_early_check.rc == 1
+  until: aci_early_check.rc != 2
+  retries: 30
+  delay: 30
+  ignore_errors: true
+
+- name: Fail if AgentClusterInstall entered an error state
+  ansible.builtin.fail:
+    msg: "{{ aci_early_check.stdout | default('AgentClusterInstall entered an error or failed state') }}"
+  when: aci_early_check.rc | default(0) == 1
+
 - name: Wait for the KubevirtCluster to become ready
   kubernetes.core.k8s_info:
     api_version: infrastructure.cluster.x-k8s.io/v1alpha1

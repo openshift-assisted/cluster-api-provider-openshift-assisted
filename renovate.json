@@ -79,12 +79,13 @@
             ],
             "postUpgradeTasks": {
                 "commands": [
-                    "cd rpm-prefetching && rpm-lockfile-prototype rpms.in.yaml"
+                    "refresh-rpm-lockfiles -f \"$RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE\""
                 ],
                 "fileFilters": [
-                    "rpm-prefetching/rpms.lock.yaml"
+                    "**/rpms.lock.yaml"
                 ],
-                "executionMode": "update"
+                "executionMode": "branch",
+                "dataFileTemplate": "[{{#each upgrades}}{\"packageFile\": \"{{{packageFile}}}\"}{{#unless @last}},{{/unless}}{{/each}}]"
             },
             "baseBranchPatterns": [
                 "backplane-2.10",

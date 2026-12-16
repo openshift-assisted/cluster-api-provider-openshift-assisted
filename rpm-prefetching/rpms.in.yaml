@@ -1,3 +1,6 @@
+context:
+  containerfile: ../Dockerfile.bootstrap-provider
+
 contentOrigin:
   repofiles:
     - ./ubi.repo

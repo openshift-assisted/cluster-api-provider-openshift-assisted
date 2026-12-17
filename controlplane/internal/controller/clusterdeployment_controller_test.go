@@ -49,11 +49,12 @@ import (
 
 const (
 	// OACP, ClusterDeployment, and Cluster share the same name
-	clusterName      = "test-cluster"
-	namespace        = "test"
-	openShiftVersion = "4.16.0"
-	testDigest       = "sha256:abc123def456789abc123def456789abc123def456789abc123def456789abcd"
-	testArchX86      = "x86_64"
+	clusterName       = "test-cluster"
+	namespace         = "test"
+	openShiftVersion  = "4.16.0"
+	testDigest        = "sha256:abc123def456789abc123def456789abc123def456789abc123def456789abcd"
+	testArchX86       = "x86_64"
+	multiReleaseImage = "quay.io/openshift-release-dev/ocp-release:4.16.0-multi"
 )
 
 var _ = Describe("ClusterDeployment Controller", func() {
@@ -114,7 +115,7 @@ var _ = Describe("ClusterDeployment Controller", func() {
 	})
 
 	When("A cluster deployment with OpenshiftAssistedControlPlanes in the same namespace referencing it", func() {
-		It("should not return error", func() {
+		It("should preserve multi architecture for mixed bootstrap configs", func() {
 			cluster := utils.NewCluster(clusterName, namespace)
 			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 
@@ -143,13 +144,13 @@ var _ = Describe("ClusterDeployment Controller", func() {
 			oacp.Spec.Config.MastersSchedulable = true
 			oacp.Spec.Config.NetworkType = "Cilium"
 			oacp.Spec.Config.MachineNetwork = []hiveext.MachineNetworkEntry{{CIDR: "10.0.0.0/16"}}
+			oacp.Spec.OpenshiftAssistedConfigSpec.CpuArchitecture = testArchX86
 
 			cd := utils.NewClusterDeploymentWithOwnerCluster(namespace, clusterName, clusterName, oacp)
 			Expect(k8sClient.Create(ctx, cd)).To(Succeed())
 
 			// create config associated with this cluster
 			config := utils.NewOpenshiftAssistedConfig(namespace, "myconfig", clusterName)
-			config.Spec.CpuArchitecture = testArchX86
 			Expect(k8sClient.Create(ctx, config)).To(Succeed())
 
 			config = utils.NewOpenshiftAssistedConfig(namespace, "myconfig-arm", clusterName)
@@ -162,7 +163,19 @@ var _ = Describe("ClusterDeployment Controller", func() {
 			Expect(k8sClient.Create(ctx, oacp)).To(Succeed())
 			Expect(k8sClient.Update(ctx, cd)).To(Succeed())
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+			localCtrl := gomock.NewController(GinkgoT())
+			localMockRemoteImage := containers.NewMockRemoteImage(localCtrl)
+			expectedImage := multiReleaseImage
+			localMockRemoteImage.EXPECT().GetDigest(expectedImage, gomock.Any()).
+				Return(testDigest, nil).Times(1)
+
+			localReconciler := &controller.ClusterDeploymentReconciler{
+				Client:      k8sClient,
+				Scheme:      k8sClient.Scheme(),
+				RemoteImage: localMockRemoteImage,
+			}
+
+			_, err := localReconciler.Reconcile(ctx, reconcile.Request{
 				NamespacedName: client.ObjectKeyFromObject(cd),
 			})
 			Expect(err).NotTo(HaveOccurred())
@@ -971,6 +984,116 @@ var _ = Describe("ClusterDeployment Controller", func() {
 		})
 	})
 
+	When("no bootstrap configs exist and OACP architecture is unset", func() {
+		It("should use x86_64 for the release image", func() {
+			localCtrl := gomock.NewController(GinkgoT())
+			localMockRemoteImage := containers.NewMockRemoteImage(localCtrl)
+			expectedImage := "quay.io/openshift-release-dev/ocp-release:4.16.0-" + testArchX86
+
+			localMockRemoteImage.EXPECT().GetDigest(expectedImage, gomock.Any()).
+				Return(testDigest, nil).Times(1)
+
+			localReconciler := &controller.ClusterDeploymentReconciler{
+				Client:      k8sClient,
+				Scheme:      k8sClient.Scheme(),
+				RemoteImage: localMockRemoteImage,
+			}
+
+			cluster := utils.NewCluster(clusterName, namespace)
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+
+			pullSecret := newPullSecret("pull-secret-no-config", namespace)
+			Expect(k8sClient.Create(ctx, pullSecret)).To(Succeed())
+
+			oacp := utils.NewOpenshiftAssistedControlPlane(namespace, "test-no-config")
+			oacp.Labels = map[string]string{
+				clusterv1.ClusterNameLabel: clusterName,
+			}
+			oacp.Spec.DistributionVersion = openShiftVersion
+			oacp.Spec.Config.PullSecretRef = &corev1.LocalObjectReference{
+				Name: "pull-secret-no-config",
+			}
+
+			cd := utils.NewClusterDeploymentWithOwnerCluster(namespace, "test-no-config", clusterName, oacp)
+			Expect(controllerutil.SetOwnerReference(cluster, oacp, testScheme)).To(Succeed())
+			Expect(controllerutil.SetOwnerReference(oacp, cd, testScheme)).To(Succeed())
+			Expect(k8sClient.Create(ctx, oacp)).To(Succeed())
+			Expect(k8sClient.Create(ctx, cd)).To(Succeed())
+
+			_, err := localReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: client.ObjectKeyFromObject(cd),
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			clusterImageSet := &hivev1.ClusterImageSet{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cd.Name}, clusterImageSet)).To(Succeed())
+			Expect(clusterImageSet.Spec.ReleaseImage).To(Equal("quay.io/openshift-release-dev/ocp-release@" + testDigest))
+
+			aci := &hiveext.AgentClusterInstall{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), aci)).To(Succeed())
+			Expect(aci.Spec.ImageSetRef).NotTo(BeNil())
+			Expect(aci.Spec.ImageSetRef.Name).To(Equal(cd.Name))
+		})
+	})
+
+	When("OACP explicitly requests multi architecture", func() {
+		It("should use multi even if a bootstrap config has another architecture", func() {
+			localCtrl := gomock.NewController(GinkgoT())
+			localMockRemoteImage := containers.NewMockRemoteImage(localCtrl)
+			expectedImage := multiReleaseImage
+
+			localMockRemoteImage.EXPECT().GetDigest(expectedImage, gomock.Any()).
+				Return(testDigest, nil).Times(1)
+
+			localReconciler := &controller.ClusterDeploymentReconciler{
+				Client:      k8sClient,
+				Scheme:      k8sClient.Scheme(),
+				RemoteImage: localMockRemoteImage,
+			}
+
+			cluster := utils.NewCluster(clusterName, namespace)
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+
+			pullSecret := newPullSecret("pull-secret-multi", namespace)
+			Expect(k8sClient.Create(ctx, pullSecret)).To(Succeed())
+
+			oacp := utils.NewOpenshiftAssistedControlPlane(namespace, "test-multi")
+			oacp.Labels = map[string]string{
+				clusterv1.ClusterNameLabel: clusterName,
+			}
+			oacp.Spec.DistributionVersion = openShiftVersion
+			oacp.Spec.OpenshiftAssistedConfigSpec.CpuArchitecture = "multi"
+			oacp.Spec.Config.PullSecretRef = &corev1.LocalObjectReference{
+				Name: "pull-secret-multi",
+			}
+
+			cd := utils.NewClusterDeploymentWithOwnerCluster(namespace, "test-multi", clusterName, oacp)
+
+			staleConfig := utils.NewOpenshiftAssistedConfig(namespace, "myconfig-multi", clusterName)
+			staleConfig.Spec.CpuArchitecture = testArchX86
+			Expect(k8sClient.Create(ctx, staleConfig)).To(Succeed())
+
+			Expect(controllerutil.SetOwnerReference(cluster, oacp, testScheme)).To(Succeed())
+			Expect(controllerutil.SetOwnerReference(oacp, cd, testScheme)).To(Succeed())
+			Expect(k8sClient.Create(ctx, oacp)).To(Succeed())
+			Expect(k8sClient.Create(ctx, cd)).To(Succeed())
+
+			_, err := localReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: client.ObjectKeyFromObject(cd),
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			clusterImageSet := &hivev1.ClusterImageSet{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cd.Name}, clusterImageSet)).To(Succeed())
+			Expect(clusterImageSet.Spec.ReleaseImage).To(Equal("quay.io/openshift-release-dev/ocp-release@" + testDigest))
+
+			aci := &hiveext.AgentClusterInstall{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), aci)).To(Succeed())
+			Expect(aci.Spec.ImageSetRef).NotTo(BeNil())
+			Expect(aci.Spec.ImageSetRef.Name).To(Equal(cd.Name))
+		})
+	})
+
 	When("updating existing tag-based ClusterImageSet", func() {
 		It("should update to digest-based reference", func() {
 			cluster := utils.NewCluster(clusterName, namespace)
@@ -989,7 +1112,7 @@ var _ = Describe("ClusterDeployment Controller", func() {
 			Expect(k8sClient.Create(ctx, pullSecret)).To(Succeed())
 
 			// Pre-create ClusterImageSet with tag-based image
-			tagBasedImage := "quay.io/openshift-release-dev/ocp-release:4.16.0-multi"
+			tagBasedImage := multiReleaseImage
 			existingImageSet := &hivev1.ClusterImageSet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-update-cis",

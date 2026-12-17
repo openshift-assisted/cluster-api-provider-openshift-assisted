@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	bootstrapv1alpha2 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/bootstrap/api/v1alpha2"
 	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/workloadclient"
 	testutils "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/test/utils"
@@ -561,5 +562,262 @@ func TestEtcdPeerURLsMatchNodeIPs(t *testing.T) {
 	}
 	if etcdPeerURLsMatchNodeIPs([]string{}, []string{"10.0.0.1"}) {
 		t.Fatal("expected empty peer URLs not to match node IP")
+	}
+}
+
+func TestGetReleaseArchitecture(t *testing.T) {
+	tests := []struct {
+		name     string
+		oacp     *controlplanev1alpha3.OpenshiftAssistedControlPlane
+		expected string
+	}{
+		{
+			name:     "nil control plane defaults to x86_64",
+			oacp:     nil,
+			expected: defaultReleaseArchitecture,
+		},
+		{
+			name:     "empty architecture defaults to x86_64",
+			oacp:     &controlplanev1alpha3.OpenshiftAssistedControlPlane{},
+			expected: defaultReleaseArchitecture,
+		},
+		{
+			name: "explicit x86_64 architecture is preserved",
+			oacp: &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: "x86_64",
+					},
+				},
+			},
+			expected: "x86_64",
+		},
+		{
+			name: "explicit arm64 architecture is preserved",
+			oacp: &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: "arm64",
+					},
+				},
+			},
+			expected: "arm64",
+		},
+		{
+			name: "explicit multi architecture is preserved",
+			oacp: &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: "multi",
+					},
+				},
+			},
+			expected: "multi",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := getReleaseArchitecture(test.oacp); got != test.expected {
+				t.Fatalf("expected architecture %q, got %q", test.expected, got)
+			}
+		})
+	}
+}
+
+func TestGetReleaseImageArchitecture(t *testing.T) {
+	tests := []struct {
+		name       string
+		oacp       *controlplanev1alpha3.OpenshiftAssistedControlPlane
+		childArchs []string
+		expected   string
+	}{
+		{
+			name:     "nil control plane defaults to x86_64",
+			oacp:     nil,
+			expected: defaultReleaseArchitecture,
+		},
+		{
+			name: "arm64 without cluster label is preserved",
+			oacp: &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: "arm64",
+					},
+				},
+			},
+			expected: "arm64",
+		},
+		{
+			name: "arm64 with no child configs is preserved",
+			oacp: &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-oacp",
+					Namespace: "test",
+					Labels: map[string]string{
+						clusterv1.ClusterNameLabel: "test-cluster",
+					},
+				},
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: "arm64",
+					},
+				},
+			},
+			expected: "arm64",
+		},
+		{
+			name: "empty and arm64 child configs select multi",
+			oacp: &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-oacp",
+					Namespace: "test",
+					Labels: map[string]string{
+						clusterv1.ClusterNameLabel: "test-cluster",
+					},
+				},
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: defaultReleaseArchitecture,
+					},
+				},
+			},
+			childArchs: []string{"", "arm64"},
+			expected:   multiReleaseArchitecture,
+		},
+		{
+			name: "explicit multi overrides a stale child architecture",
+			oacp: &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-oacp",
+					Namespace: "test",
+					Labels: map[string]string{
+						clusterv1.ClusterNameLabel: "test-cluster",
+					},
+				},
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: multiReleaseArchitecture,
+					},
+				},
+			},
+			childArchs: []string{defaultReleaseArchitecture},
+			expected:   multiReleaseArchitecture,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			utilruntime.Must(controlplanev1alpha3.AddToScheme(scheme))
+			utilruntime.Must(bootstrapv1alpha2.AddToScheme(scheme))
+
+			objects := make([]client.Object, 0, len(test.childArchs))
+			for index, architecture := range test.childArchs {
+				objects = append(objects, &bootstrapv1alpha2.OpenshiftAssistedConfig{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      fmt.Sprintf("config-%d", index),
+						Namespace: "test",
+						Labels: map[string]string{
+							clusterv1.ClusterNameLabel: "test-cluster",
+						},
+					},
+					Spec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture: architecture,
+					},
+				})
+			}
+
+			k8sClient := fakeclient.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objects...).
+				Build()
+
+			architecture, err := getReleaseImageArchitecture(context.Background(), k8sClient, test.oacp)
+			if err != nil {
+				t.Fatalf("getReleaseImageArchitecture() error = %v", err)
+			}
+			if architecture != test.expected {
+				t.Fatalf("expected architecture %q, got %q", test.expected, architecture)
+			}
+		})
+	}
+}
+
+func TestNormalizedOpenshiftAssistedConfigSpec(t *testing.T) {
+	tests := []struct {
+		name              string
+		architecture      string
+		expectedBootstrap string
+	}{
+		{
+			name:              "empty architecture defaults bootstrap to x86_64",
+			architecture:      "",
+			expectedBootstrap: defaultReleaseArchitecture,
+		},
+		{
+			name:              "multi release architecture uses concrete bootstrap architecture",
+			architecture:      multiReleaseArchitecture,
+			expectedBootstrap: defaultReleaseArchitecture,
+		},
+		{
+			name:              "arm64 architecture is preserved for bootstrap",
+			architecture:      "arm64",
+			expectedBootstrap: "arm64",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			oacp := &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+					OpenshiftAssistedConfigSpec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{
+						CpuArchitecture:  test.architecture,
+						SSHAuthorizedKey: "test-ssh-key",
+					},
+				},
+			}
+
+			spec := normalizedOpenshiftAssistedConfigSpec(oacp)
+
+			if spec.CpuArchitecture != test.expectedBootstrap {
+				t.Fatalf("expected bootstrap architecture %q, got %q", test.expectedBootstrap, spec.CpuArchitecture)
+			}
+			if spec.SSHAuthorizedKey != oacp.Spec.OpenshiftAssistedConfigSpec.SSHAuthorizedKey {
+				t.Fatalf("expected SSH key %q, got %q", oacp.Spec.OpenshiftAssistedConfigSpec.SSHAuthorizedKey, spec.SSHAuthorizedKey)
+			}
+		})
+	}
+}
+
+func TestIsMachineUpToDateDefaultsStoredArchitecture(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	utilruntime.Must(controlplanev1alpha3.AddToScheme(scheme))
+	utilruntime.Must(bootstrapv1alpha2.AddToScheme(scheme))
+	utilruntime.Must(clusterv1.AddToScheme(scheme))
+
+	oacp := testutils.NewOpenshiftAssistedControlPlane("test", "test-control-plane")
+	machine := testutils.NewMachineWithOwner("test", "test-machine", "test-cluster", oacp)
+	machine.Spec.Bootstrap.ConfigRef = clusterv1.ContractVersionedObjectReference{
+		Name: "test-bootstrap",
+	}
+	bootstrapConfig := &bootstrapv1alpha2.OpenshiftAssistedConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-bootstrap",
+			Namespace: "test",
+		},
+		Spec: bootstrapv1alpha2.OpenshiftAssistedConfigSpec{},
+	}
+
+	reconciler := &OpenshiftAssistedControlPlaneReconciler{
+		Client: fakeclient.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(machine, bootstrapConfig).
+			Build(),
+	}
+
+	if !reconciler.isMachineUpToDate(ctx, machine, oacp) {
+		t.Fatal("expected machine to be up to date when the stored architecture is empty")
 	}
 }

@@ -21,6 +21,7 @@ var _ = Describe("Pod Network DNS Fix Manifests", func() {
 		resolvConfB64 := base64.StdEncoding.EncodeToString([]byte(resolvConf))
 		restoreCommand := fmt.Sprintf(
 			"echo %s | base64 -d > /etc/resolv.conf", resolvConfB64)
+		activationCommand := "network_manager_activation_failed=0; systemctl reload NetworkManager || { systemctl restart NetworkManager || network_manager_activation_failed=1; }"
 
 		expectedFilenames := []string{
 			"00-fix-dns-pod-network.yaml",
@@ -33,8 +34,9 @@ var _ = Describe("Pod Network DNS Fix Manifests", func() {
 				"machineconfiguration.openshift.io/role: %s", roles[index])))
 			Expect(manifest.Content).To(ContainSubstring(
 				"name: capoa-dns-networkmanager-reload.service"))
+			Expect(manifest.Content).To(ContainSubstring(activationCommand))
 			Expect(manifest.Content).To(ContainSubstring(
-				"systemctl reload NetworkManager || systemctl restart NetworkManager"))
+				`&& test "$$network_manager_activation_failed" -eq 0`))
 			Expect(manifest.Content).To(ContainSubstring(restoreCommand))
 			Expect(manifest.Content).To(ContainSubstring(
 				"After=NetworkManager-wait-online.service"))

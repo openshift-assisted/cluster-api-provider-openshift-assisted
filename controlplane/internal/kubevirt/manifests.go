@@ -165,7 +165,7 @@ spec:
           [Service]
           Type=oneshot
           RemainAfterExit=yes
-          ExecStart=/bin/bash -c 'systemctl reload NetworkManager || systemctl restart NetworkManager; echo %s | base64 -d > /etc/resolv.conf'
+          ExecStart=/bin/bash -c 'network_manager_activation_failed=0; systemctl reload NetworkManager || { systemctl restart NetworkManager || network_manager_activation_failed=1; }; echo %s | base64 -d > /etc/resolv.conf && test "$$network_manager_activation_failed" -eq 0'
 
           [Install]
           WantedBy=multi-user.target
@@ -229,7 +229,7 @@ spec:
           [Service]
           Type=oneshot
           RemainAfterExit=yes
-          ExecStart=/bin/bash -c 'systemctl reload NetworkManager || systemctl restart NetworkManager; echo %s | base64 -d > /etc/resolv.conf'
+          ExecStart=/bin/bash -c 'network_manager_activation_failed=0; systemctl reload NetworkManager || { systemctl restart NetworkManager || network_manager_activation_failed=1; }; echo %s | base64 -d > /etc/resolv.conf && test "$$network_manager_activation_failed" -eq 0'
 
           [Install]
           WantedBy=multi-user.target

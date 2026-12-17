@@ -77,16 +77,6 @@
             "addLabels": [
                 "ubi"
             ],
-            "postUpgradeTasks": {
-                "commands": [
-                    "refresh-rpm-lockfiles -f \"$RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE\""
-                ],
-                "fileFilters": [
-                    "**/rpms.lock.yaml"
-                ],
-                "executionMode": "branch",
-                "dataFileTemplate": "[{{#each upgrades}}{\"packageFile\": \"{{{packageFile}}}\"}{{#unless @last}},{{/unless}}{{/each}}]"
-            },
             "baseBranchPatterns": [
                 "backplane-2.10",
                 "backplane-2.11",

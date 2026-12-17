@@ -25,4 +25,14 @@
 - name: Install kubernetes python package
   ansible.builtin.pip:
     name:
-      - kubernetes
+      - "kubernetes=={{ kubernetes_python_package_version }}"
+    executable: /usr/bin/pip3
+
+# The kubernetes ansible module imports the 'kubernetes' library on the test runner over
+# /usr/bin/python3.9; failing here surfaces a broken install immediately instead of much
+# later, mid-deployment.
+- name: Verify kubernetes python package is importable
+  ansible.builtin.command: /usr/bin/python3 -c "import kubernetes; print(kubernetes.__version__)"
+  changed_when: false
+  register: kubernetes_python_verify
+  failed_when: kubernetes_python_verify.rc != 0

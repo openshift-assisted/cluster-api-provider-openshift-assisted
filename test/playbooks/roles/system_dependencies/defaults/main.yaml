@@ -1,4 +1,8 @@
 ---
+# Rocky's /usr/bin/python3.9 caps the kubernetes client at v35.0.0 (v36+ requires >=3.10).
+# The pod's requirements (test/ansible-python-requirements.txt) are independent.
+kubernetes_python_package_version: "35.0.0"
+
 system_dependencies_packages:
   - git
   - make

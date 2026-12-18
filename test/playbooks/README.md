@@ -72,8 +72,9 @@ The following environment variables must be set before running the playbook:
 - `DIST_DIR`: Directory path where build artifacts are stored
 
 ### Optional Variables (with defaults)
-- `NUMBER_OF_NODES`: Number of available nodes (BMHs) in the test cluster (default: "7")
+- `NUMBER_OF_NODES`: Number of available nodes (BMHs) in the test cluster (default: "7"; 5-7 when `CLUSTER_IP_FAMILY=dual-stack`)
 - `CLUSTER_TOPOLOGY`: Cluster topology type - "multinode", "sno", "multinode-okd" or "sno-okd" (default: "multinode")
+- `CLUSTER_IP_FAMILY`: `ipv4` (default) or `dual-stack`. `dual-stack` is supported only with `CLUSTER_TOPOLOGY=multinode` and 5-7 nodes; every other topology keeps the IPv4 contract. See [Dual-Stack (opt-in)](#dual-stack-opt-in).
 - `CAPI_VERSION`: Cluster API version to use (default: "v1.11.3")
 - `CAPM3_VERSION`: Cluster API Provider Metal3 version (default: "v1.11.2")
 - `CONTAINER_TAG`: Container image tag for built images (default: "local")
@@ -212,6 +213,53 @@ The playbook includes configurable timing parameters for different operations:
 - **High operations**: 60 second delay, 300 retries
 
 These can be adjusted by modifying the respective variables in the playbook.
+
+## Dual-Stack (opt-in)
+
+The e2e can install the multinode workload cluster as IPv4-primary, IPv6-secondary. This changes only the **workload** cluster and the `bmh` guest LAN: the provisioning path (Kind management cluster, MetalLB, Ironic/BMO endpoints, Redfish virtual media, DHCPv4 leases, Assisted image pulls) stays IPv4, exactly as in the default IPv4 run.
+
+Supported today: `CLUSTER_TOPOLOGY=multinode` (OCP, the v1alpha3 `examples/multinode-example.yaml.j2`) with `NUMBER_OF_NODES` of 5, 6 or 7. Anything else - `sno`, OKD variants, `multinode-v1alpha2`, counts 1/8 - is rejected before any provisioning role runs. The default `CLUSTER_IP_FAMILY` (unset or `ipv4`) installs byte-for-byte what it did before; dual-stack is strictly opt-in. There is no IPv6 MetalLB pool, NAT66, public prefix or inbound route required.
+
+Isolated ULA address plan (nothing here is routable off the host):
+
+| Purpose | IPv4 (existing) | IPv6 (lab ULA) |
+|---|---|---|
+| Machine LAN; gateway on `bmh` | `192.168.222.0/24`; `.1` | `fd42:ca90:a::/64`; `fd42:ca90:a::1` |
+| VM index `i=1…N` | reserved DHCP `.31`…`.37` | static `fd42:ca90:a::101`…`::107` (`::10` + index) |
+| API / api-int; ingress / apps | `.40`; `.41` | `fd42:ca90:a::40`; `fd42:ca90:a::41` |
+| Pod; per-node subnet | `172.18.0.0/20`; `/23` | `fd42:ca90:b::/48`; `/64` |
+| Service | `10.96.0.0/12` | `fd42:ca90:c::/112` |
+
+Per-node IPv6 addresses come from one `NMStateConfig` per emulated BMH (as many as `NUMBER_OF_NODES`, 5-7, including spares), matched by MAC (`00:60:2f:31:81:NN`), with IPv4 left on DHCP and autoconf/DHCPv6 disabled; Assisted maps the logical `bmh0` interface by MAC, no guest interface name is assumed. Both the `OpenshiftAssistedControlPlane` (control plane) and the worker `OpenshiftAssistedConfigTemplate` select those configs via `capoa-e2e-network: test-multinode-dual-stack`, applied into `test-capi` before the example manifest touches the InfraEnv.
+
+Prerequisites: a disposable IPv6-enabled libvirt host (8 vCPU/16 GiB/120 GiB sparse disk per guest; 7 VMs by default) with IPv6 not globally disabled, no other interface or route overlapping the three lab prefixes above, ICMPv6/NDP guest-to-guest permitted, and access to the pinned OCP/RHCOS/Assisted images. The play fails fast - before defining anything - if IPv6 is disabled or a lab prefix is taken. It will not enable IPv6, loosen firewalls or change the uplink for you.
+
+Run the default IPv4 baseline first, clean up, then the dual-stack run (use a fresh host or clean it first; never run both concurrently on one host):
+
+```bash
+# Baseline (unchanged default install)
+unset CLUSTER_IP_FAMILY CLUSTER_TOPOLOGY NUMBER_OF_NODES
+make e2e-test
+ansible-playbook -i test/playbooks/inventories/remote_host.yaml test/playbooks/cleanup.yaml
+
+# Opt-in dual-stack install
+CLUSTER_IP_FAMILY=dual-stack CLUSTER_TOPOLOGY=multinode NUMBER_OF_NODES=7 make e2e-test
+# equivalent direct invocation:
+CLUSTER_IP_FAMILY=dual-stack CLUSTER_TOPOLOGY=multinode NUMBER_OF_NODES=7 \
+  ansible-playbook -i test/playbooks/inventories/remote_host.yaml test/playbooks/run_test.yaml
+```
+
+A bridge-only smoke run (`CLUSTER_IP_FAMILY=dual-stack SKIP_CLUSTER=true make e2e-test` on a clean host) qualifies the IPv6/libvirt path quickly but is **not** a dual-stack install confirmation; clean and reset again before the full run. `SKIP_CLUSTER`, a syntax/render check, or a `failed=0` recap with the dual-stack asserts skipped likewise do not confirm dual-stack - the dual-stack assertions must actually run.
+
+What the dual-stack run additionally asserts (all fail the role on mismatch):
+- `nmstateconfigs.agent-install.openshift.io` CRD is Established before any apply (either install path: infrastructure-operator or MCE)
+- The AgentClusterInstall carries the dual-stack networking (ordered machine/pod/service CIDRs, hostPrefix `23`/`64`, `OVNKubernetes`, ordered `apiVIPs`/`ingressVIPs`) - verified as soon as the ACI exists, with bounded polling; on failure the play dumps the MAC and `ipV4Addresses`/`ipV6Addresses` of the Agents bound to the cluster
+- The workload API answers TLS-verified `/readyz` on **each** VIP separately (`--tls-server-name=api.test-multinode.lab.home`, explicit `--server`, body must be `ok`)
+- `network.config.openshift.io/cluster` reports OVNKubernetes and the expected cluster/service networks in family order
+- Exactly 5 Ready Nodes (3 control-plane + 2 workers), each with an InternalIP in each machine network, matched `.31-.37`/`::101-::107` index pairs, no duplicates, no VIPs counted
+- A temporary dual-stack ClusterIP Service (`capoa-e2e-dual-*`) is created and its allocated `clusterIPs` verified, then deleted; the workload kubeconfig is decoded to a `0600` temp file and always removed
+
+Budget hours for a full run; runtime is dominated by image pulls and the OpenShift install. After capturing evidence, run `cleanup.yaml` or recycle the host - the cleanup removes Kind/VMs/the `bmh` network but **not** host DNS/resolver/container changes, so reset the host manually or recycle it.
 
 ## MCE Installation
 

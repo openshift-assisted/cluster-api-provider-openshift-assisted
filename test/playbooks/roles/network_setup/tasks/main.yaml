@@ -1,4 +1,80 @@
 ---
+# IPv6 preflight for the opt-in dual-stack run (CLUSTER_IP_FAMILY=dual-stack).
+# Fails before any network is defined; never enables IPv6, loosens firewalls
+# or touches the uplink configuration. The IPv6 address/route readiness
+# checks live in bmh_setup, where VMs provide carrier to the bridge.
+- name: Check IPv6 support and lab prefix collisions
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.shell: |
+    set -o pipefail
+    python3 <<'PYEOF'
+    import ipaddress, json, subprocess, sys
+
+    lab_prefixes = [ipaddress.ip_network('fd42:ca90:a::/64'),
+                    ipaddress.ip_network('fd42:ca90:b::/48'),
+                    ipaddress.ip_network('fd42:ca90:c::/112')]
+    problems = []
+
+    for knob in ('/proc/sys/net/ipv6/conf/all/disable_ipv6',
+                 '/proc/sys/net/ipv6/conf/default/disable_ipv6'):
+        try:
+            with open(knob) as f:
+                value = f.read().strip()
+        except OSError as exc:
+            problems.append('IPv6 unavailable: cannot read %s: %s' % (knob, exc))
+            continue
+        if value != '0':
+            problems.append('IPv6 disabled on host: %s = %s' % (knob, value))
+
+    for link in json.loads(subprocess.check_output(['ip', '-j', '-6', 'addr', 'show'])):
+        device = link.get('ifname')
+        if device == 'bmh':
+            continue
+        for info in link.get('addr_info', []):
+            local = info.get('local')
+            if not local:
+                continue
+            try:
+                addr = ipaddress.ip_interface('%s/%s' % (local, info.get('prefixlen')))
+            except ValueError:
+                continue
+            if any(addr.ip in prefix for prefix in lab_prefixes):
+                problems.append('address %s on interface %s overlaps the lab prefixes' % (addr, device))
+
+    for route in json.loads(subprocess.check_output(['ip', '-j', '-6', 'route', 'show'])):
+        device = route.get('dev', '')
+        if device == 'bmh':
+            continue
+        dst = route.get('dst')
+        if not dst:
+            continue
+        try:
+            net = ipaddress.ip_network(dst, strict=False)
+        except ValueError:
+            continue
+        if any(net.overlaps(prefix) for prefix in lab_prefixes):
+            problems.append('route %s via %s overlaps the lab prefixes' % (dst, device))
+
+    if problems:
+        for problem in problems:
+            print('FATAL: %s' % problem, file=sys.stderr)
+        sys.exit(1)
+    print('IPv6 support and lab prefix checks passed')
+    PYEOF
+  changed_when: false
+  failed_when: false
+  register: dual_stack_ipv6_preflight
+
+- name: Fail when the dual-stack preflight found problems
+  when: cluster_ip_family | default('ipv4') == 'dual-stack' and dual_stack_ipv6_preflight.rc != 0
+  ansible.builtin.fail:
+    msg: >-
+      {{ dual_stack_ipv6_preflight.stderr | default('dual-stack preflight failed') }}
+      The dual-stack e2e requires host IPv6 with /proc/sys/net/ipv6/conf/*/disable_ipv6 = 0
+      and no other interface or route overlapping fd42:ca90:a::/64, fd42:ca90:b::/48 or
+      fd42:ca90:c::/112. Free the lab prefixes or use a disposable host; do not work
+      around this by enabling IPv6 globally, loosening firewalls or changing the uplink.
+
 - name: Get internal IP
   ansible.builtin.command: hostname -I
   register: hostname_output
@@ -96,6 +172,8 @@
     state: active
     name: bmh
 
+# IPv6 readiness is verified once VMs exist in bmh_setup, after at least one
+# bridge port is up; a carrierless bridge never completes DAD.
 - name: Set DNS nameservers in /etc/resolv.conf
   ansible.builtin.copy:
     mode: '0644'

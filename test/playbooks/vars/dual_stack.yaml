@@ -1,0 +1,30 @@
+---
+# Private lab profile for the opt-in dual-stack e2e run
+# (CLUSTER_IP_FAMILY=dual-stack). Not a public knob: the IPv4 default path
+# never reads these values. Ordered IPv4-then-IPv6 everywhere; the IPv6
+# prefixes are on-link lab ULAs, not routable address space.
+dual_stack_profile:
+  machine_cidrs:
+    - 192.168.222.0/24
+    - fd42:ca90:a::/64
+  pod_cidrs:
+    - 172.18.0.0/20
+    - fd42:ca90:b::/48
+  service_cidrs:
+    - 10.96.0.0/12
+    - fd42:ca90:c::/112
+  api_vips:
+    - 192.168.222.40
+    - fd42:ca90:a::40
+  ingress_vips:
+    - 192.168.222.41
+    - fd42:ca90:a::41
+  gateways:
+    - 192.168.222.1
+    - fd42:ca90:a::1
+  pod_host_prefixes:
+    - 23
+    - 64
+  # String prefix; the node index (1-based decimal) is concatenated to get
+  # the per-node IPv6 address (fd42:ca90:a::101 .. fd42:ca90:a::107).
+  node_v6_base: fd42:ca90:a::10

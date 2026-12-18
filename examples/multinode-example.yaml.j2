@@ -17,9 +17,15 @@ spec:
     pods:
       cidrBlocks:
         - 172.18.0.0/20
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+        - {{ dual_stack_profile.pod_cidrs[1] }}
+{% endif %}
     services:
       cidrBlocks:
         - 10.96.0.0/12
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+        - {{ dual_stack_profile.service_cidrs[1] }}
+{% endif %}
   controlPlaneRef:
     apiGroup: controlplane.cluster.x-k8s.io
     kind: OpenshiftAssistedControlPlane
@@ -36,7 +42,11 @@ metadata:
   namespace: test-capi
 spec:
   controlPlaneEndpoint:
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+    host: api.test-multinode.lab.home
+{% else %}
     host: test-multinode.lab.home
+{% endif %}
     port: 6443
   noCloudProvider: true
 ---
@@ -49,6 +59,11 @@ metadata:
     #cluster.x-k8s.io/release-image-repository-override: registry.ci.openshift.org/ocp/release
 spec:
   openshiftAssistedConfigSpec:
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+    nmStateConfigLabelSelector:
+      matchLabels:
+        capoa-e2e-network: test-multinode-dual-stack
+{% endif %}
     pullSecretRef:
       name: "pull-secret"
     sshAuthorizedKey: "{{ ssh_authorized_key }}"
@@ -60,8 +75,18 @@ spec:
   config:
     apiVIPs:
     - 192.168.222.40
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+    - {{ dual_stack_profile.api_vips[1] }}
+{% endif %}
     ingressVIPs:
     - 192.168.222.41
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+    - {{ dual_stack_profile.ingress_vips[1] }}
+    machineNetwork:
+    - cidr: {{ dual_stack_profile.machine_cidrs[0] }}
+    - cidr: {{ dual_stack_profile.machine_cidrs[1] }}
+    networkType: OVNKubernetes
+{% endif %}
     baseDomain: lab.home
     pullSecretRef:
       name: "pull-secret"
@@ -164,6 +189,11 @@ metadata:
 spec:
   template:
     spec:
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+      nmStateConfigLabelSelector:
+        matchLabels:
+          capoa-e2e-network: test-multinode-dual-stack
+{% endif %}
       nodeRegistration:
         name: $METADATA_NAME
         kubeletExtraLabels:

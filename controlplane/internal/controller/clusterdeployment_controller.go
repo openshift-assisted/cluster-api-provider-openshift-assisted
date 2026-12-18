@@ -219,12 +219,11 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 	log.WithValues("openshiftassisted_control_plane", acp.Name, "openshiftassisted_control_plane_namespace", acp.Namespace)
 
-	arch, err := getArchitectureFromBootstrapConfigs(ctx, r.Client, acp)
+	architecture, err := getReleaseImageArchitecture(ctx, r.Client, acp)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	releaseImage := getReleaseImage(*acp, arch)
+	releaseImage := getReleaseImage(*acp, architecture)
 
 	pullSecret, err := auth.GetPullSecret(r.Client, ctx, acp)
 	if err != nil {

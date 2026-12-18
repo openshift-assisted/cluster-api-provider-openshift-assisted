@@ -254,7 +254,7 @@ func (r *OpenshiftAssistedControlPlaneReconciler) Reconcile(ctx context.Context,
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	architecture, err := getArchitectureFromBootstrapConfigs(ctx, r.Client, oacp)
+	architecture, err := getReleaseImageArchitecture(ctx, r.Client, oacp)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -568,58 +568,80 @@ func (r *OpenshiftAssistedControlPlaneReconciler) propagateControlPlaneEndpoint(
 	return nil
 }
 
-func getArchitectureFromBootstrapConfigs(ctx context.Context, k8sClient client.Client, oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) (string, error) {
-	defaultArch := "multi"
+const defaultReleaseArchitecture = "x86_64"
+const multiReleaseArchitecture = "multi"
 
-	// if oacp is nil, return default arch
+func getReleaseArchitecture(oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) string {
 	if oacp == nil {
-		return defaultArch, nil
+		return defaultReleaseArchitecture
 	}
 
-	// if no clusterName label available, return default arch
+	architecture := oacp.Spec.OpenshiftAssistedConfigSpec.CpuArchitecture
+	if architecture == "" {
+		return defaultReleaseArchitecture
+	}
+
+	return architecture
+}
+
+func getBootstrapArchitecture(oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) string {
+	architecture := getReleaseArchitecture(oacp)
+	if architecture == multiReleaseArchitecture {
+		return defaultReleaseArchitecture
+	}
+
+	return architecture
+}
+
+func getReleaseImageArchitecture(ctx context.Context, k8sClient client.Client, oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) (string, error) {
+	if oacp == nil {
+		return defaultReleaseArchitecture, nil
+	}
+
+	architecture := getReleaseArchitecture(oacp)
+	if architecture == multiReleaseArchitecture {
+		return architecture, nil
+	}
+
 	clusterName, ok := oacp.Labels[clusterv1.ClusterNameLabel]
 	if !ok {
-		return defaultArch, nil
+		return architecture, nil
 	}
-	labelSelector := map[string]string{
-		clusterv1.ClusterNameLabel: clusterName,
-	}
+
+	var configList bootstrapv1alpha2.OpenshiftAssistedConfigList
 	listOptions := []client.ListOption{
 		client.InNamespace(oacp.Namespace),
-		client.MatchingLabels(labelSelector),
+		client.MatchingLabels(map[string]string{clusterv1.ClusterNameLabel: clusterName}),
 	}
-	var configList bootstrapv1alpha2.OpenshiftAssistedConfigList
 	if err := k8sClient.List(ctx, &configList, listOptions...); err != nil {
 		return "", err
 	}
 
-	architectures := make([]string, 0)
+	architectures := make(map[string]struct{})
 	for _, config := range configList.Items {
-		architectures = append(architectures, config.Spec.CpuArchitecture)
+		if config.Spec.CpuArchitecture == "" {
+			architectures[defaultReleaseArchitecture] = struct{}{}
+			continue
+		}
+		architectures[config.Spec.CpuArchitecture] = struct{}{}
 	}
-	return getArchitecture(architectures, defaultArch), nil
+	if len(architectures) > 1 {
+		return multiReleaseArchitecture, nil
+	}
+
+	return architecture, nil
 }
 
-func getArchitecture(architectures []string, defaultArchitecture string) string {
-	// by default, return multi arch
-	if len(architectures) < 1 {
-		return defaultArchitecture
+func normalizedOpenshiftAssistedConfigSpec(oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) bootstrapv1alpha2.OpenshiftAssistedConfigSpec {
+	if oacp == nil {
+		spec := bootstrapv1alpha2.OpenshiftAssistedConfigSpec{}
+		spec.CpuArchitecture = getBootstrapArchitecture(nil)
+		return spec
 	}
-	// if there is only one architecture, return it
-	if len(architectures) == 1 {
-		return architectures[0]
-	}
-	firstArch := architectures[0]
-	for _, arch := range architectures {
-		if arch != firstArch {
-			return defaultArchitecture
-		}
-	}
-	// if all architectures are the same, check for empty
-	if firstArch == "" {
-		return defaultArchitecture
-	}
-	return firstArch
+
+	spec := *oacp.Spec.OpenshiftAssistedConfigSpec.DeepCopy()
+	spec.CpuArchitecture = getBootstrapArchitecture(oacp)
+	return spec
 }
 
 func (r *OpenshiftAssistedControlPlaneReconciler) upgradeWorkloadCluster(ctx context.Context, cluster *clusterv1.Cluster, oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane, architecture string, pullSecret []byte) (ctrl.Result, error) {
@@ -1531,7 +1553,7 @@ func (r *OpenshiftAssistedControlPlaneReconciler) isMachineUpToDate(ctx context.
 		return false
 	}
 
-	expectedBootstrapConfigSpec := oacp.Spec.OpenshiftAssistedConfigSpec
+	expectedBootstrapConfigSpec := normalizedOpenshiftAssistedConfigSpec(oacp)
 	bootstrapConfig := &bootstrapv1alpha2.OpenshiftAssistedConfig{}
 	if err := r.Get(ctx, types.NamespacedName{Name: machine.Spec.Bootstrap.ConfigRef.Name, Namespace: machine.Namespace}, bootstrapConfig); err != nil {
 		log.V(logutil.DebugLevel).Info("Machine not up-to-date: Failed to get bootstrap config",
@@ -1541,7 +1563,11 @@ func (r *OpenshiftAssistedControlPlaneReconciler) isMachineUpToDate(ctx context.
 		return false
 	}
 
-	if !equality.Semantic.DeepDerivative(expectedBootstrapConfigSpec, bootstrapConfig.Spec) {
+	actualBootstrapConfigSpec := bootstrapConfig.Spec
+	if actualBootstrapConfigSpec.CpuArchitecture == "" {
+		actualBootstrapConfigSpec.CpuArchitecture = defaultReleaseArchitecture
+	}
+	if !equality.Semantic.DeepDerivative(expectedBootstrapConfigSpec, actualBootstrapConfigSpec) {
 		log.V(logutil.DebugLevel).Info("Machine not up-to-date: Bootstrap config spec mismatch",
 			"machine", machine.Name,
 			"expectedCpuArch", expectedBootstrapConfigSpec.CpuArchitecture,
@@ -1771,7 +1797,7 @@ func (r *OpenshiftAssistedControlPlaneReconciler) generateOpenshiftAssistedConfi
 		}
 	}
 
-	spec := *oacp.Spec.OpenshiftAssistedConfigSpec.DeepCopy()
+	spec := normalizedOpenshiftAssistedConfigSpec(oacp)
 
 	if isKubeVirtInfra(cluster) {
 		inheritKubeVirtConfigDefaults(&spec, oacp)

@@ -33,9 +33,8 @@ import (
 // that will be injected into the tenant cluster during installation, and returns
 // the manifest references to include in AgentClusterInstall.
 //
-// serviceIPs provides the ClusterIPs of the API and Ingress services, used to
-// configure the DNS proxy so api-int resolves to the service ClusterIP (enabling
-// MCS access during installation through the service).
+// serviceDNSConfig provides the API service ClusterIP and hub router CNAME used
+// to configure tenant DNS resolution.
 //
 // releaseImage and pullSecret are used to resolve component images from the OCP
 // release payload (CCM, CSI, ose-cli).
@@ -44,7 +43,7 @@ func EnsureKubeVirtManifests(
 	c client.Client,
 	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
 	infraNamespace string,
-	serviceIPs *ServiceIPs,
+	serviceDNSConfig *ServiceDNSConfig,
 	oseCliImage string,
 	releaseImage string,
 	pullSecret []byte,
@@ -117,7 +116,7 @@ func EnsureKubeVirtManifests(
 		clusterName = oacp.Name
 	}
 
-	refs, err := ensurePodNetworkingManifests(ctx, c, oacp, serviceIPs, infraCoreDNSIP, clusterName)
+	refs, err := ensurePodNetworkingManifests(ctx, c, oacp, serviceDNSConfig, infraCoreDNSIP, clusterName)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +131,7 @@ func ensurePodNetworkingManifests(
 	ctx context.Context,
 	c client.Client,
 	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
-	serviceIPs *ServiceIPs,
+	serviceDNSConfig *ServiceDNSConfig,
 	infraCoreDNSIP string,
 	clusterName string,
 ) ([]hiveext.ManifestsConfigMapReference, error) {
@@ -141,8 +140,8 @@ func ensurePodNetworkingManifests(
 
 	if podNet {
 		apiClusterIP := ""
-		if serviceIPs != nil {
-			apiClusterIP = serviceIPs.APIClusterIP
+		if serviceDNSConfig != nil {
+			apiClusterIP = serviceDNSConfig.APIClusterIP
 		}
 		podNetDNSFixManifests := GeneratePodNetworkDNSFixManifests(clusterName, oacp.Spec.Config.BaseDomain, apiClusterIP, infraCoreDNSIP)
 		if len(podNetDNSFixManifests) > 0 {
@@ -161,14 +160,13 @@ func ensurePodNetworkingManifests(
 		refs = append(refs, hiveext.ManifestsConfigMapReference{Name: NetworkMTUConfigMapName})
 	}
 
-	var apiIPs, ingressIPs []string
-	if serviceIPs != nil {
-		if serviceIPs.APIClusterIP != "" {
-			apiIPs = []string{serviceIPs.APIClusterIP}
+	var apiIPs []string
+	ingressCNAME := ""
+	if serviceDNSConfig != nil {
+		if serviceDNSConfig.APIClusterIP != "" {
+			apiIPs = []string{serviceDNSConfig.APIClusterIP}
 		}
-		if serviceIPs.IngressClusterIP != "" {
-			ingressIPs = []string{serviceIPs.IngressClusterIP}
-		}
+		ingressCNAME = serviceDNSConfig.IngressCNAME
 	}
 
 	dnsProxyManifests := GenerateDNSProxyManifestsWithIPs(
@@ -177,7 +175,7 @@ func ensurePodNetworkingManifests(
 		oacp.Namespace,
 		infraCoreDNSIP,
 		apiIPs,
-		ingressIPs,
+		ingressCNAME,
 	)
 	if len(dnsProxyManifests) > 0 {
 		if err := ensureManifestsConfigMap(ctx, c, oacp, DNSProxyConfigMapName, dnsProxyManifests); err != nil {

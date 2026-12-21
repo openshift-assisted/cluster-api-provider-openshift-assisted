@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 
 	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
 	appsv1 "k8s.io/api/apps/v1"
@@ -69,10 +70,10 @@ func GetCoreDNSImage(resolvedCoreDNSImage string) string {
 	return DefaultCoreDNSImage
 }
 
-// DNSProxyConfig holds the IPs used for DNS resolution in the tenant cluster.
+// DNSProxyConfig holds the values used for DNS resolution in the tenant cluster.
 type DNSProxyConfig struct {
-	APIIP      string
-	IngressIPs []string
+	APIIP        string
+	IngressCNAME string
 }
 
 // EnsureDNSProxy deploys a CoreDNS-based DNS proxy on port 5353 that resolves
@@ -108,15 +109,23 @@ func EnsureDNSProxy(
 		return fmt.Errorf("invalid FQDN %q: %s", fqdn, errs[0])
 	}
 
-	// 1. CoreDNS ConfigMap
-	corefile := generateCorefile(fqdn, DefaultInfraClusterDNSIP, []string{config.APIIP}, config.IngressIPs)
-	cmData := map[string]string{
-		"Corefile": generateAppsCorefile(fqdn) + corefile,
-		"apps.db":  generateAppsZoneFile(fqdn, config.IngressIPs),
+	upstreamDNS, err := GetInfraCoreDNSIP(ctx, c)
+	if err != nil {
+		return fmt.Errorf("failed to resolve infra CoreDNS ClusterIP: %w", err)
 	}
+
+	// 1. CoreDNS ConfigMap
+	corefile := generateCorefile(fqdn, upstreamDNS, []string{config.APIIP})
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: TenantDNSCorefileName, Namespace: namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, c, cm, func() error {
-		cm.Data = cmData
+		appsZone := generateAppsZoneFile(fqdn, config.IngressCNAME)
+		if config.IngressCNAME == "" && cm.Data["apps.db"] != "" {
+			appsZone = cm.Data["apps.db"]
+		}
+		cm.Data = map[string]string{
+			"Corefile": generateCatchAllCorefile(upstreamDNS) + generateAppsCorefile(fqdn) + corefile,
+			"apps.db":  appsZone,
+		}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("failed to ensure corefile: %w", err)
@@ -189,6 +198,28 @@ func EnsureDNSProxy(
 	}
 
 	return nil
+}
+
+// GetDNSProxyIngressCNAME returns the CNAME currently published by the DNS
+// proxy. It is used to preserve the last known value when router discovery is
+// temporarily unavailable.
+func GetDNSProxyIngressCNAME(ctx context.Context, c client.Reader, namespace string) string {
+	configMap := &corev1.ConfigMap{}
+	if err := c.Get(ctx, client.ObjectKey{Name: TenantDNSCorefileName, Namespace: namespace}, configMap); err != nil {
+		return ""
+	}
+	return ingressCNAMEFromZoneFile(configMap.Data["apps.db"])
+}
+
+func ingressCNAMEFromZoneFile(zone string) string {
+	for _, line := range strings.Split(zone, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[0] != "*" || fields[2] != "IN" || fields[3] != "CNAME" {
+			continue
+		}
+		return fields[4]
+	}
+	return ""
 }
 
 // GetDNSProxyClusterIP returns the ClusterIP of the DNS proxy service.
@@ -324,29 +355,6 @@ func RemoveDNSForwardingRule(ctx context.Context, c client.Client, clusterName, 
 	})
 }
 
-// GetRouterNodeIPs returns the pod IPs of virt-launcher pods for the cluster's
-// control plane VMs.
-func GetRouterNodeIPs(ctx context.Context, c client.Reader, clusterName, namespace string) ([]string, error) {
-	pods := &corev1.PodList{}
-	if err := c.List(ctx, pods,
-		client.InNamespace(namespace),
-		client.MatchingLabels{
-			"cluster.x-k8s.io/cluster-name": clusterName,
-			"cluster.x-k8s.io/role":         "control-plane",
-		},
-	); err != nil {
-		return nil, err
-	}
-
-	var ips []string
-	for _, pod := range pods.Items {
-		if pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" {
-			ips = append(ips, pod.Status.PodIP)
-		}
-	}
-	return ips, nil
-}
-
 // retryOnConflict retries fn up to maxRetries times when it returns a conflict error.
 func retryOnConflict(maxRetries int, fn func() error) error {
 	var err error
@@ -359,23 +367,20 @@ func retryOnConflict(maxRetries int, fn func() error) error {
 	return err
 }
 
-const (
-	defaultInfraCoreDNSIP = "172.30.0.10"
-)
+const defaultInfraCoreDNSIP = "172.30.0.10"
 
 // GetInfraCoreDNSIP resolves the infra cluster's CoreDNS ClusterIP by looking
-// up the dns-default Service in openshift-dns. Falls back to the standard
-// OpenShift default (172.30.0.10) if the lookup fails.
-func GetInfraCoreDNSIP(ctx context.Context, infraClient client.Client) string {
+// up the dns-default Service in openshift-dns.
+func GetInfraCoreDNSIP(ctx context.Context, infraClient client.Client) (string, error) {
 	svc := &corev1.Service{}
 	if err := infraClient.Get(ctx, client.ObjectKey{
 		Name:      "dns-default",
 		Namespace: "openshift-dns",
 	}, svc); err != nil {
-		return defaultInfraCoreDNSIP
+		return "", fmt.Errorf("failed to get infra dns-default Service: %w", err)
 	}
 	if svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == "None" {
-		return defaultInfraCoreDNSIP
+		return "", fmt.Errorf("infra dns-default Service has no ClusterIP")
 	}
-	return svc.Spec.ClusterIP
+	return svc.Spec.ClusterIP, nil
 }

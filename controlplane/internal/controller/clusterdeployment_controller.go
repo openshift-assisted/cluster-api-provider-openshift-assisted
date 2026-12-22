@@ -69,6 +69,10 @@ const (
 	ignitionCASecretSuffix             = "-ignition-ca"
 	ignitionCASecretKey                = "tls.crt"
 	remoteIgnitionCARefreshInterval    = time.Hour
+	installInvokerManifestsConfigMap   = "capoa-install-invoker-manifests"
+	installInvokerPatchFilename        = "openshift-install-manifests.yaml.patch_01_capoa_invoker"
+	kubeVirtInstallInvoker             = "capoa-kubevirt"
+	metal3InstallInvoker               = "capoa-metal3"
 )
 
 var (
@@ -492,6 +496,10 @@ func (r *ClusterDeploymentReconciler) ensureAgentClusterInstall(
 
 	workerNodes := r.getWorkerNodesCount(ctx, cluster)
 	clusterNetwork, serviceNetwork := getClusterNetworks(cluster)
+	if err := r.ensureInstallInvokerManifests(ctx, clusterDeployment, &oacp, cluster); err != nil {
+		log.Error(err, "failed to ensure install invoker manifests ConfigMap")
+		return ctrl.Result{}, err
+	}
 	additionalManifests := getClusterAdditionalManifestRefs(oacp, cluster)
 
 	aci := &hiveext.AgentClusterInstall{
@@ -864,6 +872,7 @@ func getClusterAdditionalManifestRefs(acp controlplanev1alpha3.OpenshiftAssisted
 	if len(acp.Spec.Config.ManifestsConfigMapRefs) > 0 {
 		additionalManifests = append(additionalManifests, acp.Spec.Config.ManifestsConfigMapRefs...)
 	}
+	additionalManifests = append(additionalManifests, hiveext.ManifestsConfigMapReference{Name: installInvokerManifestsConfigMap})
 
 	if acp.Spec.Config.ImageRegistryRef != nil {
 		additionalManifests = append(additionalManifests, hiveext.ManifestsConfigMapReference{Name: imageregistry.ImageConfigMapName})
@@ -898,6 +907,43 @@ func getClusterAdditionalManifestRefs(acp controlplanev1alpha3.OpenshiftAssisted
 	}
 
 	return additionalManifests
+}
+
+func (r *ClusterDeploymentReconciler) ensureInstallInvokerManifests(
+	ctx context.Context,
+	clusterDeployment *hivev1.ClusterDeployment,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	cluster *clusterv1.Cluster,
+) error {
+	configMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      installInvokerManifestsConfigMap,
+			Namespace: clusterDeployment.Namespace,
+		},
+	}
+
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, configMap, func() error {
+		configMap.Data = map[string]string{
+			installInvokerPatchFilename: getInstallInvokerPatch(getInstallInvoker(cluster)),
+		}
+		return controllerutil.SetOwnerReference(oacp, configMap, r.Scheme)
+	})
+	return err
+}
+
+func getInstallInvoker(cluster *clusterv1.Cluster) string {
+	if isKubeVirtInfra(cluster) {
+		return kubeVirtInstallInvoker
+	}
+	return metal3InstallInvoker
+}
+
+func getInstallInvokerPatch(invoker string) string {
+	return fmt.Sprintf(`---
+- op: replace
+  path: /data/invoker
+  value: %s
+`, invoker)
 }
 
 func (r *ClusterDeploymentReconciler) createImageRegistry(ctx context.Context, registryName, registryNamespace string) error {

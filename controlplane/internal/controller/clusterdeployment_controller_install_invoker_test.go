@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	hiveext "github.com/openshift/assisted-service/api/hiveextension/v1beta1"
 	hivev1 "github.com/openshift/hive/apis/hive/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -29,6 +31,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
 )
@@ -119,21 +122,22 @@ func TestEnsureAgentClusterInstallSetsInstallInvoker(t *testing.T) {
 				t.Fatalf("failed to get AgentClusterInstall: %v", err)
 			}
 
+			expectedConfigMapName := getInstallInvokerConfigMapName(clusterDeployment)
 			foundRef := false
 			for _, ref := range aci.Spec.ManifestsConfigMapRefs {
-				if ref.Name == installInvokerManifestsConfigMap {
+				if ref.Name == expectedConfigMapName {
 					foundRef = true
 					break
 				}
 			}
 			if !foundRef {
 				t.Fatalf("expected AgentClusterInstall to reference %s, got %#v",
-					installInvokerManifestsConfigMap, aci.Spec.ManifestsConfigMapRefs)
+					expectedConfigMapName, aci.Spec.ManifestsConfigMapRefs)
 			}
 
 			configMap := &corev1.ConfigMap{}
 			if err := k8sClient.Get(context.Background(), types.NamespacedName{
-				Name:      installInvokerManifestsConfigMap,
+				Name:      expectedConfigMapName,
 				Namespace: clusterDeployment.Namespace,
 			}, configMap); err != nil {
 				t.Fatalf("failed to get install invoker ConfigMap: %v", err)
@@ -153,6 +157,68 @@ func TestEnsureAgentClusterInstallSetsInstallInvoker(t *testing.T) {
 			}
 			if !foundOwner {
 				t.Fatalf("expected ConfigMap to be owned by %s, got %#v", oacp.Name, configMap.OwnerReferences)
+			}
+		})
+	}
+}
+
+func TestGetInstallInvokerPatchUpdatesOnlyInvoker(t *testing.T) {
+	tests := []struct {
+		name            string
+		invoker         string
+		expectedInvoker string
+	}{
+		{
+			name:            "KubeVirt infrastructure",
+			invoker:         kubeVirtInstallInvoker,
+			expectedInvoker: "capoa-kubevirt",
+		},
+		{
+			name:            "metal3 infrastructure",
+			invoker:         metal3InstallInvoker,
+			expectedInvoker: "capoa-metal3",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			patchJSON, err := yaml.YAMLToJSON([]byte(getInstallInvokerPatch(test.invoker)))
+			if err != nil {
+				t.Fatalf("failed to convert install invoker patch to JSON: %v", err)
+			}
+			patch, err := jsonpatch.DecodePatch(patchJSON)
+			if err != nil {
+				t.Fatalf("failed to decode install invoker patch: %v", err)
+			}
+
+			configMap := &corev1.ConfigMap{
+				Data: map[string]string{
+					"invoker": "openshift-install",
+					"version": "4.19.0",
+					"other":   "preserve-me",
+				},
+			}
+			configMapJSON, err := json.Marshal(configMap)
+			if err != nil {
+				t.Fatalf("failed to marshal openshift-install-manifests: %v", err)
+			}
+			patchedJSON, err := patch.Apply(configMapJSON)
+			if err != nil {
+				t.Fatalf("failed to apply install invoker patch: %v", err)
+			}
+
+			patchedConfigMap := &corev1.ConfigMap{}
+			if err := json.Unmarshal(patchedJSON, patchedConfigMap); err != nil {
+				t.Fatalf("failed to unmarshal patched openshift-install-manifests: %v", err)
+			}
+			if patchedConfigMap.Data["invoker"] != test.expectedInvoker {
+				t.Fatalf("expected invoker %q, got %q", test.expectedInvoker, patchedConfigMap.Data["invoker"])
+			}
+			if patchedConfigMap.Data["version"] != configMap.Data["version"] {
+				t.Fatalf("expected version to remain %q, got %q", configMap.Data["version"], patchedConfigMap.Data["version"])
+			}
+			if patchedConfigMap.Data["other"] != configMap.Data["other"] {
+				t.Fatalf("expected unrelated key to remain %q, got %q", configMap.Data["other"], patchedConfigMap.Data["other"])
 			}
 		})
 	}

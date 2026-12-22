@@ -184,7 +184,14 @@ var _ = Describe("ClusterDeployment Controller", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), aci)).To(Succeed())
 
 			// Assert exposed ACI fields are derived from ACP
-			Expect(aci.Spec.ManifestsConfigMapRefs).To(Equal(oacp.Spec.Config.ManifestsConfigMapRefs))
+			expectedManifestRefs := append(
+				[]hiveext.ManifestsConfigMapReference{},
+				oacp.Spec.Config.ManifestsConfigMapRefs...,
+			)
+			expectedManifestRefs = append(expectedManifestRefs, hiveext.ManifestsConfigMapReference{
+				Name: fmt.Sprintf("%s-%s", cd.Name, "capoa-install-invoker-manifests"),
+			})
+			Expect(aci.Spec.ManifestsConfigMapRefs).To(Equal(expectedManifestRefs))
 			Expect(aci.Spec.DiskEncryption).To(Equal(oacp.Spec.Config.DiskEncryption))
 			Expect(aci.Spec.Proxy).To(Equal(oacp.Spec.Config.Proxy))
 			Expect(aci.Spec.MastersSchedulable).To(Equal(oacp.Spec.Config.MastersSchedulable))

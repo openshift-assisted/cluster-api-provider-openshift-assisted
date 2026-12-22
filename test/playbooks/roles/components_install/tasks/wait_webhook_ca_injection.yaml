@@ -1,0 +1,63 @@
+---
+# Wait for cert-manager's cainjector to inject CA bundles.
+# Webhook pods being Available does not imply the API server can verify their
+# certificate; cainjector populates caBundle asynchronously. Applying cluster
+# objects before injection causes the API server to reject the webhook call
+# with "x509: certificate signed by unknown authority".
+# Only objects carrying the cert-manager.io/inject-ca-from annotation are
+# considered; everything else passes immediately. Values are read at their
+# exact JSON paths; one attempt is capped by a time budget so a stalled API
+# server cannot hang the wait.
+
+- name: Wait for webhook CA bundle injection
+  ansible.builtin.shell: |
+    set -o pipefail
+    fail=0
+    budget=60
+    start=$(date +%s)
+
+    remaining() { echo $(( start + budget - $(date +%s) )); }
+    kget() {
+      local t
+      t=$(remaining)
+      if [ "$t" -le 0 ]; then
+        echo "time budget exhausted" >&2
+        return 3
+      fi
+      kubectl get "$@" --request-timeout="${t}s"
+    }
+
+    for kind in validatingwebhookconfigurations mutatingwebhookconfigurations; do
+      names=$(kget "$kind" -o name) || { echo "list $kind failed"; exit 1; }
+      for obj in $names; do
+        ann=$(kget "$obj" -o jsonpath='{.metadata.annotations}') || { echo "get $obj failed"; fail=1; continue; }
+        grep -q '"cert-manager.io/inject-ca-from"' <<<"$ann" || continue
+        total=$(kget "$obj" -o jsonpath='{.webhooks[*].name}' | wc -w)
+        bundles=$(kget "$obj" -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{"\n"}{end}' | grep -c . || true)
+        missing=$(( total - bundles ))
+        if [ "$missing" -gt 0 ]; then
+          echo "$obj: $total webhook(s), $bundles with caBundle"
+          fail=1
+        fi
+      done
+    done
+
+    names=$(kget customresourcedefinitions -o name) || { echo "list customresourcedefinitions failed"; exit 1; }
+    for obj in $names; do
+      ann=$(kget "$obj" -o jsonpath='{.metadata.annotations}') || { echo "get $obj failed"; fail=1; continue; }
+      grep -q '"cert-manager.io/inject-ca-from"' <<<"$ann" || continue
+      strategy=$(kget "$obj" -o jsonpath='{.spec.conversion.strategy}')
+      [ "$strategy" = "Webhook" ] || continue
+      cb=$(kget "$obj" -o jsonpath='{.spec.conversion.webhook.clientConfig.caBundle}')
+      if [ -z "$cb" ]; then
+        echo "$obj: conversion webhook caBundle missing"
+        fail=1
+      fi
+    done
+
+    exit $fail
+  register: ca_injection_check
+  changed_when: false
+  retries: "{{ medium_retries | int }}"
+  delay: "{{ medium_delay | int }}"
+  until: ca_injection_check.rc == 0

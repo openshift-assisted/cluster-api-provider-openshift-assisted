@@ -1,0 +1,32 @@
+apiVersion: agent-install.openshift.io/v1beta1
+kind: NMStateConfig
+metadata:
+  name: bmh-vm-{{ '%02x' | format(node_index | int) }}-dual-stack
+  namespace: "{{ test_namespace | default('test-capi') }}"
+  labels:
+    capoa-e2e-network: test-multinode-dual-stack
+spec:
+  interfaces:
+    - name: bmh0
+      macAddress: 00:60:2f:31:81:{{ '%02x' | format(node_index | int) }}
+  config:
+    interfaces:
+      - name: bmh0
+        type: ethernet
+        state: up
+        ipv4:
+          enabled: true
+          dhcp: true
+        ipv6:
+          enabled: true
+          dhcp: false
+          autoconf: false
+          address:
+            - ip: {{ dual_stack_profile.node_v6_base }}{{ node_index | int }}
+              prefix-length: 64
+    routes:
+      config:
+        - destination: "::/0"
+          next-hop-address: {{ dual_stack_profile.gateways[1] }}
+          next-hop-interface: bmh0
+          table-id: 254

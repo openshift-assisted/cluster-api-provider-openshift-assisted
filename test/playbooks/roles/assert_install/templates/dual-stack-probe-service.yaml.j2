@@ -1,0 +1,19 @@
+---
+# Selectorless dual-stack ClusterIP probe for the workload cluster. Applied
+# (and removed) around the dual-stack Service verification in the assert_install
+# role; fixed name so re-runs and cleanup are idempotent.
+apiVersion: v1
+kind: Service
+metadata:
+  name: capoa-e2e-dual-probe
+  namespace: default
+  labels:
+    capoa-e2e-dual-probe: 'true'
+spec:
+  ipFamilyPolicy: RequireDualStack
+  ipFamilies:
+    - IPv4
+    - IPv6
+  ports:
+    - port: 80
+      protocol: TCP

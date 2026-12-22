@@ -1,0 +1,256 @@
+---
+# Opt-in dual-stack (CLUSTER_IP_FAMILY=dual-stack) verification for the
+# workload cluster. Included from main.yaml with dual_stack_phase=aci|workload.
+# Every check here fails the role on mismatch; there is no warn-and-continue.
+# Checks verify the dual-stack deployment and node health, not the lab address
+# plan: both address families must be present in the networking, OVNKubernetes
+# must be the network type, the VIP pairs must be present, and every Ready
+# node must carry an address in each family.
+
+- name: Dual-stack ACI verification
+  when: dual_stack_phase == 'aci'
+  block:
+    # As soon as the ACI exists: poll a fresh object per attempt until
+    # CAPOA has reconciled the dual-stack networking into it.
+    - name: Wait for the ACI to carry the dual-stack configuration
+      kubernetes.core.k8s_info:
+        api_version: extensions.hive.openshift.io/v1beta1
+        kind: AgentClusterInstall
+        name: "{{ cluster_name }}"
+        namespace: "{{ test_namespace }}"
+      register: aci_dual_stack
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ medium_delay | int }}"
+      until: >-
+        aci_dual_stack.resources is defined and
+        aci_dual_stack.resources | length > 0 and
+        aci_dual_stack.resources[0].spec.networking is defined and
+        (aci_dual_stack.resources[0].spec.networking.serviceNetwork | default([])
+          | select('search', ':') | list | length >= 1)
+
+    - name: Assert the ACI carries dual-stack networking
+      ansible.builtin.assert:
+        that:
+          - aci_networking.networkType | default('') == 'OVNKubernetes'
+          - aci_machine | select('search', ':') | list | length >= 1
+          - aci_machine | reject('search', ':') | list | length >= 1
+          - aci_cluster | select('search', ':') | list | length >= 1
+          - aci_cluster | reject('search', ':') | list | length >= 1
+          - aci_service_networks | select('search', ':') | list | length >= 1
+          - aci_service_networks | reject('search', ':') | list | length >= 1
+          - aci_api_vips | length == 2
+          - aci_api_vips | select('match', '^[0-9]+\\.') | list | length == 1
+          - aci_ingress_vips | length == 2
+          - aci_ingress_vips | select('match', '^[0-9]+\\.') | list | length == 1
+        fail_msg: >-
+          AgentClusterInstall {{ cluster_name }} does not report dual-stack
+          networking (OVNKubernetes, IPv4+IPv6 machine/cluster/service networks,
+          dual api/ingress VIP pairs): {{ aci_networking }}
+      vars:
+        aci_networking: "{{ aci_dual_stack.resources[0].spec.networking | default({}) }}"
+        aci_machine: "{{ aci_networking.machineNetwork | default([]) | selectattr('cidr', 'defined') | map(attribute='cidr') | list }}"
+        aci_cluster: "{{ aci_networking.clusterNetwork | default([]) | selectattr('cidr', 'defined') | map(attribute='cidr') | list }}"
+        aci_service_networks: "{{ aci_networking.serviceNetwork | default([]) }}"
+        aci_api_vips: "{{ aci_dual_stack.resources[0].spec.apiVIPs | default([]) }}"
+        aci_ingress_vips: "{{ aci_dual_stack.resources[0].spec.ingressVIPs | default([]) }}"
+  rescue:
+    - name: Dump dual-stack discovery diagnostics for agents bound to this cluster
+      kubernetes.core.k8s_info:
+        api_version: agent-install.openshift.io/v1beta1
+        kind: Agent
+        namespace: "{{ test_namespace }}"
+      register: agent_diagnostics
+      failed_when: false
+
+    - name: Show per-interface and condition details of the bound Agents
+      ansible.builtin.debug:
+        msg: >-
+          agent={{ item.metadata.name }}
+          mac={{ (item.status.inventory.interfaces | default([])) | map(attribute='macAddress') | list }}
+          ipV4Addresses={{ (item.status.inventory.interfaces | default([])) | map(attribute='ipV4Addresses') | list }}
+          ipV6Addresses={{ (item.status.inventory.interfaces | default([])) | map(attribute='ipV6Addresses') | list }}
+          conditions={{ item.status.conditions | default([]) }}
+      loop: "{{ (agent_diagnostics.resources | default([]))
+                 | selectattr('spec.clusterDeploymentName', 'defined')
+                 | selectattr('spec.clusterDeploymentName.name', 'equalto', cluster_name)
+                 | list }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Note when no Agents are bound yet
+      ansible.builtin.debug:
+        msg: "diagnostics: no Agents are bound to cluster {{ cluster_name }} yet"
+      when: >-
+        ((agent_diagnostics.resources | default([]))
+         | selectattr('spec.clusterDeploymentName', 'defined')
+         | selectattr('spec.clusterDeploymentName.name', 'equalto', cluster_name)
+         | list | length) == 0
+
+    - name: Fail after dumping diagnostics
+      ansible.builtin.fail:
+        msg: >-
+          The AgentClusterInstall for {{ cluster_name }} does not report dual-stack
+          networking (OVNKubernetes, IPv4+IPv6 machine/cluster/service networks,
+          dual api/ingress VIP pairs) after
+          {{ medium_retries }} attempts. See the Agent diagnostics above: an Agent bound
+          to the cluster without ipV6Addresses on MAC 00:60:2f:31:81:NN usually means the
+          InfraEnv NMStateConfig was not selected, or the host failed DAD; an unbound BMH
+          is expected and is not a discovered node.
+
+- name: Dual-stack workload verification
+  when: dual_stack_phase == 'workload'
+  block:
+    - name: Wait for the workload kubeconfig secret on the management cluster
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        name: "{{ cluster_name }}-kubeconfig"
+        namespace: "{{ test_namespace }}"
+      register: workload_kubeconfig
+      until: >-
+        workload_kubeconfig.resources is defined and
+        workload_kubeconfig.resources | length > 0
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ medium_delay | int }}"
+      no_log: true
+
+    - name: Write the workload kubeconfig to a temporary file
+      ansible.builtin.tempfile:
+        state: file
+        suffix: -workload-kubeconfig
+      register: workload_kubeconfig_file
+      no_log: true
+
+    - name: Decode the workload kubeconfig into the temporary file
+      ansible.builtin.copy:
+        dest: "{{ workload_kubeconfig_file.path }}"
+        content: "{{ workload_kubeconfig.resources[0].data.value | b64decode }}"
+        mode: '0600'
+      no_log: true
+
+    - name: Verify the workload API responds on both families
+      ansible.builtin.shell: |
+        set -e
+        for endpoint in '{{ dual_stack_profile.api_vips[0] }}' '[{{ dual_stack_profile.api_vips[1] }}]'; do
+          body=$(NO_PROXY='*' no_proxy='*' kubectl --kubeconfig {{ workload_kubeconfig_file.path | quote }} \
+            --server="https://${endpoint}:6443" \
+            --tls-server-name=api.{{ cluster_name }}.lab.home \
+            --request-timeout=10s get --raw=/readyz)
+          if [ "${body}" != "ok" ]; then
+            echo "endpoint ${endpoint} returned unexpected /readyz body: '${body}'" >&2
+            exit 1
+          fi
+          echo "endpoint ${endpoint}: ok"
+        done
+      register: readyz_verify
+      changed_when: false
+      retries: "{{ medium_retries | int }}"
+      delay: "{{ medium_delay | int }}"
+      until: readyz_verify.rc == 0
+      environment:
+        NO_PROXY: '*'
+        no_proxy: '*'
+
+    - name: Wait for all workload nodes Ready
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ workload_kubeconfig_file.path }}"
+        kind: Node
+      register: workload_nodes
+      retries: "{{ high_retries | int }}"
+      delay: "{{ high_delay | int }}"
+      until: >-
+        workload_nodes.resources is defined and
+        (workload_nodes.resources
+          | community.general.json_query('[?status.conditions[?type==`Ready` && status==`True`]]')
+        ) | length == 5
+
+    - name: Collect Ready nodes and their control-plane membership
+      ansible.builtin.set_fact:
+        ready_nodes: "{{ workload_nodes.resources
+           | community.general.json_query('[?status.conditions[?type==`Ready` && status==`True`]]') }}"
+        control_plane_nodes: "{{ workload_nodes.resources
+           | community.general.json_query('[?status.conditions[?type==`Ready` && status==`True`]]
+               | [?contains(keys(metadata.labels), `node-role.kubernetes.io/control-plane`)
+                  || contains(keys(metadata.labels), `node-role.kubernetes.io/master`)]') }}"
+
+    - name: Assert 3 control-plane and 2 worker Ready nodes
+      ansible.builtin.assert:
+        that:
+          - ready_nodes | length == 5
+          - control_plane_nodes | length == 3
+          - (ready_nodes | length) - (control_plane_nodes | length) == 2
+        fail_msg: >-
+          expected 5 Ready Nodes (3 control-plane, 2 workers), got
+          {{ ready_nodes | length }} Ready ({{ control_plane_nodes | length }} control-plane:
+          {{ control_plane_nodes | map(attribute='metadata.name') | list }})
+
+    - name: Verify each Ready node has an address in both machine networks
+      ansible.builtin.assert:
+        that:
+          - node_v4 | length >= 1
+          - node_v6 | length >= 1
+        fail_msg: >-
+          node {{ item.metadata.name }}: expected at least one IPv4 and one IPv6
+          InternalIP (got: {{ node_ips }})
+      vars:
+        node_ips: "{{ item.status.addresses | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | list }}"
+        node_v4: "{{ node_ips | select('match', '^[0-9]+\\.') | list }}"
+        node_v6: "{{ node_ips | reject('match', '^[0-9]+\\.') | list }}"
+      loop: "{{ ready_nodes }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Probe dual-stack Service allocation
+      block:
+        # Fixed name (see dual-stack-probe-service.yaml.j2) so create, read-back
+        # and cleanup are idempotent; a leaked probe from a torn-down run is
+        # destroyed with the workload VMs and is adopted as a no-op otherwise.
+        - name: Create a temporary selectorless dual-stack Service
+          kubernetes.core.k8s:
+            kubeconfig: "{{ workload_kubeconfig_file.path }}"
+            state: present
+            definition: "{{ lookup('template', 'dual-stack-probe-service.yaml.j2') }}"
+          changed_when: true
+
+        - name: Read back the allocated probe Service
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ workload_kubeconfig_file.path }}"
+            api_version: v1
+            kind: Service
+            name: capoa-e2e-dual-probe
+            namespace: default
+          register: probe_service_info
+          failed_when: probe_service_info.resources | length != 1
+
+        - name: Verify the allocated Service is dual-stack
+          ansible.builtin.assert:
+            that:
+              - probe_svc.spec.ipFamilyPolicy == 'RequireDualStack'
+              - probe_svc.spec.ipFamilies == ['IPv4', 'IPv6']
+              - cluster_ips_v4 | length == 1
+              - cluster_ips_v6 | length == 1
+            fail_msg: >-
+              probe Service is not dual-stack: ipFamilyPolicy={{ probe_svc.spec.ipFamilyPolicy }}
+              ipFamilies={{ probe_svc.spec.ipFamilies }} clusterIPs={{ probe_svc.spec.clusterIPs }}
+          vars:
+            probe_svc: "{{ probe_service_info.resources[0] }}"
+            cluster_ips: "{{ probe_svc.spec.clusterIPs | default([]) }}"
+            cluster_ips_v4: "{{ cluster_ips | select('match', '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$') | list }}"
+            cluster_ips_v6: "{{ cluster_ips | reject('match', '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$') | list }}"
+      always:
+        - name: Remove the temporary probe Service
+          kubernetes.core.k8s:
+            kubeconfig: "{{ workload_kubeconfig_file.path }}"
+            api_version: v1
+            kind: Service
+            name: capoa-e2e-dual-probe
+            namespace: default
+            state: absent
+          failed_when: false
+  always:
+    - name: Remove the workload kubeconfig from the runner
+      ansible.builtin.file:
+        path: "{{ workload_kubeconfig_file.path }}"
+        state: absent
+      when: workload_kubeconfig_file is defined
+      no_log: true

@@ -33,3 +33,8 @@
 - name: Install CAPI components via MCE chart
   ansible.builtin.include_tasks: capi_mce.yaml
   when: not skip_capi_install and use_mce_chart
+
+# Creating cluster objects before cainjector has written the CA bundles makes
+# the API server reject webhook calls with x509 unknown authority
+- name: Wait for webhook CA bundle injection
+  ansible.builtin.include_tasks: wait_webhook_ca_injection.yaml

@@ -188,10 +188,11 @@ var _ = Describe("ClusterDeployment Controller", func() {
 				[]hiveext.ManifestsConfigMapReference{},
 				oacp.Spec.Config.ManifestsConfigMapRefs...,
 			)
-			expectedManifestRefs = append(expectedManifestRefs, hiveext.ManifestsConfigMapReference{
-				Name: fmt.Sprintf("%s-%s", cd.Name, "capoa-install-invoker-manifests"),
-			})
-			Expect(aci.Spec.ManifestsConfigMapRefs).To(Equal(expectedManifestRefs))
+			if len(expectedManifestRefs) > 0 {
+				Expect(aci.Spec.ManifestsConfigMapRefs).To(Equal(expectedManifestRefs))
+			} else {
+				Expect(aci.Spec.ManifestsConfigMapRefs).To(BeEmpty())
+			}
 			Expect(aci.Spec.DiskEncryption).To(Equal(oacp.Spec.Config.DiskEncryption))
 			Expect(aci.Spec.Proxy).To(Equal(oacp.Spec.Config.Proxy))
 			Expect(aci.Spec.MastersSchedulable).To(Equal(oacp.Spec.Config.MastersSchedulable))

@@ -9,9 +9,17 @@
   <mac address='52:54:00:fb:8a:5f'/>
   <ip address='192.168.222.1' netmask='255.255.255.0'>
     <dhcp>
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+      <range start='192.168.222.2' end='192.168.222.39'/>
+      <range start='192.168.222.42' end='192.168.222.254'/>
+{% else %}
       <range start='192.168.222.2' end='192.168.222.254'/>
+{% endif %}
     </dhcp>
   </ip>
+{% if (cluster_ip_family | default('ipv4')) == 'dual-stack' %}
+  <ip family='ipv6' address='{{ dual_stack_profile.gateways[1] }}' prefix='{{ dual_stack_profile.machine_cidrs[1].split("/")[1] }}'/>
+{% endif %}
   <dnsmasq:options>
 {% for dns in host_dns_servers %}
     <dnsmasq:option value='server={{ dns }}'/>

@@ -1,4 +1,75 @@
 ---
+# IPv6 preflight for the opt-in dual-stack run (CLUSTER_IP_FAMILY=dual-stack).
+# Fails before any network is defined; never enables IPv6, loosens firewalls
+# or touches the uplink configuration. The IPv6 address/route readiness
+# checks live in bmh_setup, where VMs provide carrier to the bridge.
+# The lab prefixes are fixed. Overlap is decided by the kernel: 'ip addr
+# show to P' lists only addresses inside P, and 'route show root P' lists
+# sub-prefix routes while 'route show match P' lists covering routes (up to
+# ::/0). Empty output from all nine probes means the prefixes are free.
+- name: Read the IPv6 sysctls
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - /proc/sys/net/ipv6/conf/all/disable_ipv6
+    - /proc/sys/net/ipv6/conf/default/disable_ipv6
+  register: ipv6_sysctls
+  failed_when: false
+
+- name: List addresses and routes inside the lab prefixes
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.command: "ip -j -6 {{ item }}"
+  loop:
+    - addr show to fd42:ca90:a::/64
+    - addr show to fd42:ca90:b::/48
+    - addr show to fd42:ca90:c::/112
+    - route show root fd42:ca90:a::/64
+    - route show match fd42:ca90:a::/64
+    - route show root fd42:ca90:b::/48
+    - route show match fd42:ca90:b::/48
+    - route show root fd42:ca90:c::/112
+    - route show match fd42:ca90:c::/112
+  register: lab_prefix_probes
+  changed_when: false
+
+# The default (::/0) route is excluded from the route probes: it always
+# covers the lab prefixes and says nothing about ownership of the space.
+- name: Collect the lab prefixes that already carry addresses
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.set_fact:
+    lab_prefix_overlaps: >-
+      {{ lab_prefix_overlaps | default([]) + ([item.item] if (item.stdout | default('[]', true) | from_json
+         | selectattr('ifname', 'defined') | selectattr('ifname', 'ne', 'bmh') | list | length > 0) else []) }}
+  loop: "{{ lab_prefix_probes.results | selectattr('item', 'match', '^addr') | list }}"
+
+- name: Collect the lab prefixes that already carry routes
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.set_fact:
+    lab_prefix_overlaps: >-
+      {{ lab_prefix_overlaps | default([]) + ([item.item] if (item.stdout | default('[]', true) | from_json
+         | selectattr('dev', 'defined') | selectattr('dev', 'ne', 'bmh')
+         | selectattr('dst', 'ne', 'default') | selectattr('dst', 'ne', '::/0') | list | length > 0) else []) }}
+  loop: "{{ lab_prefix_probes.results | selectattr('item', 'match', '^route') | list }}"
+
+- name: Assert IPv6 is enabled and the lab prefixes are free
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  ansible.builtin.assert:
+    that:
+      - sysctl_values | length == 2
+      - sysctl_values | select('ne', '0') | list | length == 0
+      - lab_prefix_overlaps | default([]) | length == 0
+    fail_msg: >-
+      The dual-stack e2e requires host IPv6 with /proc/sys/net/ipv6/conf/{all,default}/disable_ipv6 = 0
+      and no other interface or route overlapping fd42:ca90:a::/64, fd42:ca90:b::/48 or
+      fd42:ca90:c::/112. Got: disable_ipv6={{ sysctl_values }},
+      overlapping={{ lab_prefix_overlaps | default([]) }}.
+      Free the lab prefixes or use a disposable host; do not work around this by enabling
+      IPv6 globally, loosening firewalls or changing the uplink.
+  vars:
+    sysctl_values: >-
+      {{ ipv6_sysctls.results | selectattr('content', 'defined') | map(attribute='content') | map('b64decode') | map('trim') | list }}
+
 - name: Get internal IP
   ansible.builtin.command: hostname -I
   register: hostname_output
@@ -96,6 +167,8 @@
     state: active
     name: bmh
 
+# IPv6 readiness is verified once VMs exist in bmh_setup, after at least one
+# bridge port is up; a carrierless bridge never completes DAD.
 - name: Set DNS nameservers in /etc/resolv.conf
   ansible.builtin.copy:
     mode: '0644'

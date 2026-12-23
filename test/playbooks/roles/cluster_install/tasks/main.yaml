@@ -6,6 +6,46 @@
     name: "{{ test_namespace }}"
     state: present
 
+# Dual-stack only: the NMStateConfigs must exist before the InfraEnv
+# reconciles hosts, so wait for the CRD before applying the example.
+- name: Wait for the NMStateConfig CRD to be established
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  kubernetes.core.k8s_info:
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: nmstateconfigs.agent-install.openshift.io
+    wait: true
+    wait_condition:
+      type: Established
+      status: 'True'
+    wait_timeout: 300
+  register: nmstate_crd
+  failed_when: false
+  changed_when: false
+
+- name: Fail when the NMStateConfig CRD is not established
+  when: cluster_ip_family | default('ipv4') == 'dual-stack' and (nmstate_crd.resources is not defined or nmstate_crd.resources | length == 0)
+  ansible.builtin.fail:
+    msg: >-
+      nmstateconfigs.agent-install.openshift.io did not become Established within 300s
+      on this management cluster. The dual-stack e2e requires the NMStateConfig CRD
+      from the assisted installer (infrastructure-operator or MCE install path).
+      Check that the assisted manifests were applied and that the pinned MCE/
+      infrastructure-operator release ships the agent-install.openshift.io
+      NMStateConfig CRD before retrying.
+
+# One NMStateConfig per emulated BMH, including spares: assisted selects
+# hosts by MAC, so assignment to a specific VM is not predictable.
+- name: Apply dual-stack NMStateConfig per emulated BMH
+  when: cluster_ip_family | default('ipv4') == 'dual-stack'
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'dual-stack-nmstate.yaml.j2') | from_yaml }}"
+  loop: "{{ range(1, (number_of_nodes | int) + 1) | list }}"
+  loop_control:
+    loop_var: node_index
+    label: "{{ node_index }}"
+
 - name: Apply example manifest
   kubernetes.core.k8s:
     state: present

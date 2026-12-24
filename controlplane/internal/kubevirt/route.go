@@ -18,8 +18,6 @@ package kubevirt
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -34,6 +32,8 @@ import (
 )
 
 const hubRouterServiceName = "router-default"
+const defaultIngressControllerName = "default"
+const routeAdmittedConditionType = "Admitted"
 
 var (
 	routeGVK             = schema.GroupVersionKind{Group: "route.openshift.io", Version: "v1", Kind: "Route"}
@@ -42,16 +42,41 @@ var (
 )
 
 // EnsureExternalRoutes creates passthrough OpenShift Routes on the infra cluster
-// for the tenant cluster's API and bridge-networking ingress traffic.
+// for a bridge-networking tenant's API and ingress traffic.
 //
 // The API Route forwards SNI-matched traffic on port 443 to the API service
-// (targetPort 6443). In bridge networking, the wildcard ingress Route forwards
-// *.apps.<cluster>.<baseDomain> to the ingress service. Pod networking creates
-// per-tenant-route Routes after the tenant kubeconfig is available.
-//
-// This is used in pod-networking mode where baseDomain is a subdomain of the
-// infra cluster's apps domain.
+// (targetPort 6443). The wildcard ingress Route forwards
+// *.apps.<cluster>.<baseDomain> to the bridge ingress Service on port 443.
+// External DNS normally resolves the apps domain directly to the tenant
+// IngressVIP; the Routes are retained for compatibility with deployments that
+// deliberately resolve that domain through the infra router.
 func EnsureExternalRoutes(
+	ctx context.Context,
+	c client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	clusterName string,
+	namespace string,
+	setOwnerReference bool,
+) error {
+	if err := EnsureExternalAPIRoute(ctx, c, oacp, clusterName, namespace); err != nil {
+		return err
+	}
+	return EnsureExternalIngressRoute(
+		ctx,
+		c,
+		oacp,
+		clusterName,
+		namespace,
+		clusterName+IngressServiceNameSuffix,
+		443,
+		setOwnerReference,
+	)
+}
+
+// EnsureExternalAPIRoute creates the tenant API passthrough Route. Pod-network
+// reconciliation creates this Route before the tenant kubeconfig is available;
+// it does not depend on the tenant ingress NodePort.
+func EnsureExternalAPIRoute(
 	ctx context.Context,
 	c client.Client,
 	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
@@ -62,9 +87,7 @@ func EnsureExternalRoutes(
 
 	baseDomain := oacp.Spec.Config.BaseDomain
 	apiHost := fmt.Sprintf("api.%s.%s", clusterName, baseDomain)
-	appsHost := fmt.Sprintf("apps.%s.%s", clusterName, baseDomain)
 	apiServiceName := clusterName + APIServiceNameSuffix
-	ingressServiceName := clusterName + IngressServiceNameSuffix
 
 	apiRoute, err := buildPassthroughRoute(
 		clusterName+"-api-route",
@@ -83,144 +106,150 @@ func EnsureExternalRoutes(
 	}
 	log.Info("ensured API passthrough route", "host", apiHost)
 
-	podNetworking := IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs)
-	if podNetworking {
-		legacyIngressRoute := &unstructured.Unstructured{}
-		legacyIngressRoute.SetGroupVersionKind(routeGVK)
-		legacyIngressRoute.SetName(clusterName + "-ingress-route")
-		legacyIngressRoute.SetNamespace(namespace)
-		if err := c.Delete(ctx, legacyIngressRoute); err != nil && !errors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete legacy ingress wildcard route: %w", err)
+	return nil
+}
+
+// EnsureExternalIngressRoute creates the tenant apps wildcard passthrough
+// Route. OpenShift Route targetPort selects a Service targetPort, not a Service
+// port. For pod networking, that value is the tenant default router's HTTPS
+// NodePort.
+// The Route host includes a disposable leading label because OpenShift's
+// Subdomain wildcard policy replaces the configured host's first label.
+// Therefore, wildcard.apps.<cluster>.<baseDomain> matches
+// *.apps.<cluster>.<baseDomain>, which is the tenant apps domain.
+func EnsureExternalIngressRoute(
+	ctx context.Context,
+	c client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	clusterName string,
+	namespace string,
+	targetServiceName string,
+	targetPort int,
+	setOwnerReference bool,
+) error {
+	if targetPort <= 0 {
+		return fmt.Errorf("invalid tenant ingress target port %d", targetPort)
+	}
+
+	log := ctrl.LoggerFrom(ctx)
+
+	baseDomain := oacp.Spec.Config.BaseDomain
+	appsHost := fmt.Sprintf("apps.%s.%s", clusterName, baseDomain)
+	routeHost := "wildcard." + appsHost
+	ingressRoute, err := buildPassthroughRoute(
+		clusterName+"-ingress-route",
+		namespace,
+		routeHost,
+		targetServiceName,
+		targetPort,
+		"Subdomain",
+		"",
+	)
+	if err != nil {
+		return fmt.Errorf("failed to build ingress route: %w", err)
+	}
+	if setOwnerReference &&
+		ingressRoute.GetNamespace() == oacp.GetNamespace() &&
+		IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
+		if err := controllerutil.SetOwnerReference(oacp, ingressRoute, c.Scheme()); err != nil {
+			return fmt.Errorf("failed to set ingress route owner: %w", err)
 		}
 	}
-	if !podNetworking {
-		ingressRoute, err := buildPassthroughRoute(
-			clusterName+"-ingress-route",
-			namespace,
-			"wildcard."+appsHost,
-			ingressServiceName,
-			443,
-			"Subdomain",
-			"",
-		)
-		if err != nil {
-			return fmt.Errorf("failed to build ingress route: %w", err)
-		}
-		if err := ensureRoute(ctx, c, ingressRoute); err != nil {
-			return fmt.Errorf("failed to ensure ingress wildcard route: %w", err)
-		}
-		log.Info("ensured ingress wildcard passthrough route", "host", "*."+appsHost)
+	if err := ensureRoute(ctx, c, ingressRoute); err != nil {
+		return fmt.Errorf("failed to ensure ingress wildcard route: %w", err)
 	}
+	log.Info("ensured ingress wildcard passthrough route", "host", routeHost)
 
 	return nil
 }
 
-type tenantIngressHostConfig struct {
-	host           string
-	secure         bool
-	rootInsecure   bool
-	wildcardPolicy string
-	paths          map[string]struct{}
+// IsExternalIngressRouteAdmitted reports whether the default infra router has
+// admitted the pod-network wildcard Route. A false result without an error
+// means admission is still pending or has not populated Route status yet.
+func IsExternalIngressRouteAdmitted(
+	ctx context.Context,
+	c client.Reader,
+	clusterName string,
+	namespace string,
+) (bool, error) {
+	route := &unstructured.Unstructured{}
+	route.SetGroupVersionKind(routeGVK)
+	if err := c.Get(ctx, types.NamespacedName{
+		Name:      clusterName + "-ingress-route",
+		Namespace: namespace,
+	}, route); err != nil {
+		return false, fmt.Errorf("failed to get ingress wildcard route: %w", err)
+	}
+
+	ingresses, _, err := unstructured.NestedSlice(route.Object, "status", "ingress")
+	if err != nil {
+		return false, fmt.Errorf("failed to read ingress wildcard route status: %w", err)
+	}
+
+	for _, ingressValue := range ingresses {
+		ingress, ok := ingressValue.(map[string]interface{})
+		if !ok {
+			return false, fmt.Errorf("status.ingress entry is not an object")
+		}
+
+		routerName, _, err := unstructured.NestedString(ingress, "routerName")
+		if err != nil {
+			return false, fmt.Errorf("failed to read ingress wildcard route router name: %w", err)
+		}
+		if routerName != defaultIngressControllerName {
+			continue
+		}
+
+		conditions, _, err := unstructured.NestedSlice(ingress, "conditions")
+		if err != nil {
+			return false, fmt.Errorf("failed to read ingress wildcard route conditions: %w", err)
+		}
+		for _, conditionValue := range conditions {
+			condition, ok := conditionValue.(map[string]interface{})
+			if !ok {
+				return false, fmt.Errorf("status.ingress condition is not an object")
+			}
+
+			conditionType, _, err := unstructured.NestedString(condition, "type")
+			if err != nil {
+				return false, fmt.Errorf("failed to read ingress wildcard route condition type: %w", err)
+			}
+			if conditionType != routeAdmittedConditionType {
+				continue
+			}
+
+			status, _, err := unstructured.NestedString(condition, "status")
+			if err != nil {
+				return false, fmt.Errorf("failed to read ingress wildcard route admission status: %w", err)
+			}
+			if strings.EqualFold(status, "True") {
+				return true, nil
+			}
+
+			reason, _, _ := unstructured.NestedString(condition, "reason")
+			message, _, _ := unstructured.NestedString(condition, "message")
+			return false, fmt.Errorf(
+				"default router rejected ingress wildcard route: status=%q reason=%q message=%q",
+				status, reason, message,
+			)
+		}
+	}
+
+	return false, nil
 }
 
-// EnsureTenantIngressRoutes mirrors tenant Routes that use the tenant apps
-// domain onto the infra cluster's default router. A host with TLS Routes gets
-// a host-level passthrough Route, while each non-root path gets a port-80
-// Route that lets the tenant router apply its own HTTP behavior. Hosts with
-// only HTTP traffic use a non-TLS Route on port 80.
-func EnsureTenantIngressRoutes(
+// DeleteTenantIngressRoutes removes Routes mirrored by the previous
+// host-specific implementation. The wildcard passthrough Route makes those
+// mirrors unnecessary and can serve every HTTPS host immediately.
+func DeleteTenantIngressRoutes(
 	ctx context.Context,
-	infraClient client.Client,
-	tenantClient client.Client,
-	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	c client.Client,
 	clusterName string,
 	namespace string,
 ) error {
-	hosts, err := collectTenantIngressHostConfigs(ctx, tenantClient, oacp, clusterName)
-	if err != nil {
-		return err
-	}
-
-	desiredRoutes := make(map[string]struct{})
-	ensureDesiredRoute := func(name string, route *unstructured.Unstructured, err error) error {
-		if err != nil {
-			return fmt.Errorf("failed to build tenant ingress Route: %w", err)
-		}
-		route.SetLabels(map[string]string{
-			LabelApp:             clusterName + "-tenant-ingress",
-			LabelCAPIClusterName: clusterName,
-		})
-		if route.GetNamespace() == oacp.Namespace {
-			if err := controllerutil.SetOwnerReference(oacp, route, infraClient.Scheme()); err != nil {
-				return fmt.Errorf("failed to set tenant ingress Route owner: %w", err)
-			}
-		}
-		if err := ensureRoute(ctx, infraClient, route); err != nil {
-			return fmt.Errorf("failed to ensure tenant ingress Route: %w", err)
-		}
-		desiredRoutes[name] = struct{}{}
-		return nil
-	}
-
-	for _, config := range hosts {
-		if config.secure {
-			insecurePolicy := "Redirect"
-			if len(config.paths) > 0 {
-				insecurePolicy = "None"
-			}
-			name := tenantIngressRouteName(clusterName, config.host, "", "https")
-			route, err := buildPassthroughRoute(
-				name,
-				namespace,
-				config.host,
-				clusterName+IngressServiceNameSuffix,
-				443,
-				config.wildcardPolicy,
-				insecurePolicy,
-			)
-			if err := ensureDesiredRoute(name, route, err); err != nil {
-				return err
-			}
-		}
-
-		for path := range config.paths {
-			name := tenantIngressRouteName(clusterName, config.host, path, "http")
-			route, err := buildTenantHTTPRoute(
-				name,
-				namespace,
-				config.host,
-				path,
-				config.wildcardPolicy,
-				clusterName+IngressServiceNameSuffix,
-			)
-			if err := ensureDesiredRoute(name, route, err); err != nil {
-				return err
-			}
-		}
-
-		if config.rootInsecure {
-			rootHTTPPath := ""
-			if config.secure {
-				rootHTTPPath = "/"
-			}
-			name := tenantIngressRouteName(clusterName, config.host, "", "http")
-			route, err := buildTenantHTTPRoute(
-				name,
-				namespace,
-				config.host,
-				rootHTTPPath,
-				config.wildcardPolicy,
-				clusterName+IngressServiceNameSuffix,
-			)
-			if err := ensureDesiredRoute(name, route, err); err != nil {
-				return err
-			}
-		}
-	}
-
 	managedRoutes := &unstructured.UnstructuredList{}
 	managedRoutes.SetGroupVersionKind(routeListGVK)
-	if err := infraClient.List(
+	if err := c.List(
 		ctx,
 		managedRoutes,
 		client.InNamespace(namespace),
@@ -232,144 +261,11 @@ func EnsureTenantIngressRoutes(
 		return fmt.Errorf("failed to list managed tenant ingress Routes: %w", err)
 	}
 	for i := range managedRoutes.Items {
-		managedRoute := &managedRoutes.Items[i]
-		if _, exists := desiredRoutes[managedRoute.GetName()]; exists {
-			continue
-		}
-		if err := infraClient.Delete(ctx, managedRoute); err != nil {
-			return fmt.Errorf("failed to delete stale tenant ingress Route: %w", err)
+		if err := c.Delete(ctx, &managedRoutes.Items[i]); err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete managed tenant ingress Route: %w", err)
 		}
 	}
-
 	return nil
-}
-
-func collectTenantIngressHostConfigs(
-	ctx context.Context,
-	tenantClient client.Client,
-	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
-	clusterName string,
-) (map[string]*tenantIngressHostConfig, error) {
-	tenantRoutes := &unstructured.UnstructuredList{}
-	tenantRoutes.SetGroupVersionKind(routeListGVK)
-	if err := tenantClient.List(ctx, tenantRoutes); err != nil {
-		return nil, fmt.Errorf("failed to list tenant Routes: %w", err)
-	}
-
-	appsHost := strings.ToLower(fmt.Sprintf("apps.%s.%s", clusterName, oacp.Spec.Config.BaseDomain))
-	hosts := make(map[string]*tenantIngressHostConfig)
-	for i := range tenantRoutes.Items {
-		tenantRoute := &tenantRoutes.Items[i]
-		host, err := tenantRouteHostName(tenantRoute)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read tenant Route host: %w", err)
-		}
-		if !isTenantAppsHost(host, appsHost) {
-			continue
-		}
-
-		tls, found, err := unstructured.NestedMap(tenantRoute.Object, "spec", "tls")
-		if err != nil {
-			return nil, fmt.Errorf("failed to read tenant Route TLS: %w", err)
-		}
-		wildcardPolicy, _, err := unstructured.NestedString(tenantRoute.Object, "spec", "wildcardPolicy")
-		if err != nil {
-			return nil, fmt.Errorf("failed to read tenant Route wildcard policy: %w", err)
-		}
-		path, _, err := unstructured.NestedString(tenantRoute.Object, "spec", "path")
-		if err != nil {
-			return nil, fmt.Errorf("failed to read tenant Route path: %w", err)
-		}
-
-		config, exists := hosts[host]
-		if !exists {
-			config = &tenantIngressHostConfig{host: host, paths: map[string]struct{}{}}
-			hosts[host] = config
-		}
-		secure := found && len(tls) > 0
-		config.secure = config.secure || secure
-		if wildcardPolicy == "Subdomain" {
-			config.wildcardPolicy = "Subdomain"
-		}
-		if path == "" {
-			config.rootInsecure = config.rootInsecure || !secure
-			continue
-		}
-		config.paths[path] = struct{}{}
-	}
-	return hosts, nil
-}
-
-func tenantRouteHostName(route *unstructured.Unstructured) (string, error) {
-	host, _, err := unstructured.NestedString(route.Object, "spec", "host")
-	if err != nil {
-		return "", fmt.Errorf("failed to read spec.host: %w", err)
-	}
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host != "" {
-		return host, nil
-	}
-
-	ingresses, _, err := unstructured.NestedSlice(route.Object, "status", "ingress")
-	if err != nil {
-		return "", fmt.Errorf("failed to read status.ingress: %w", err)
-	}
-	if len(ingresses) == 0 {
-		return "", nil
-	}
-	ingress, ok := ingresses[0].(map[string]interface{})
-	if !ok {
-		return "", fmt.Errorf("status.ingress[0] is not an object")
-	}
-	host, _, err = unstructured.NestedString(ingress, "host")
-	if err != nil {
-		return "", fmt.Errorf("failed to read status.ingress[0].host: %w", err)
-	}
-	return strings.ToLower(strings.TrimSpace(host)), nil
-}
-
-func isTenantAppsHost(host, appsHost string) bool {
-	return host != "" && (host == appsHost || strings.HasSuffix(host, "."+appsHost))
-}
-
-func tenantIngressRouteName(clusterName, host, path, protocol string) string {
-	hash := sha256.Sum256([]byte(host + "\x00" + path + "\x00" + protocol))
-	return fmt.Sprintf("%s-ingress-%s", clusterName, hex.EncodeToString(hash[:])[:12])
-}
-
-func buildTenantHTTPRoute(
-	name,
-	namespace string,
-	host,
-	path,
-	wildcardPolicy,
-	serviceName string,
-) (*unstructured.Unstructured, error) {
-	route := &unstructured.Unstructured{}
-	route.SetGroupVersionKind(routeGVK)
-	route.SetName(name)
-	route.SetNamespace(namespace)
-
-	spec := map[string]interface{}{
-		"host": host,
-		"to": map[string]interface{}{
-			"kind": "Service",
-			"name": serviceName,
-		},
-		"port": map[string]interface{}{
-			"targetPort": int64(80),
-		},
-	}
-	if wildcardPolicy != "" {
-		spec["wildcardPolicy"] = wildcardPolicy
-	}
-	if path != "" {
-		spec["path"] = path
-	}
-	if err := unstructured.SetNestedMap(route.Object, spec, "spec"); err != nil {
-		return nil, fmt.Errorf("failed to build route spec for %s: %w", name, err)
-	}
-	return route, nil
 }
 
 // EnsureIngressControllerWildcardPolicy patches the default IngressController to allow

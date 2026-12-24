@@ -43,6 +43,10 @@ const (
 	LabelCAPIClusterName = "cluster.x-k8s.io/cluster-name"
 	// LabelCAPIRole is the CAPI role label key.
 	LabelCAPIRole = "cluster.x-k8s.io/role"
+	// LabelKubeVirt is the KubeVirt group label key.
+	LabelKubeVirt = "kubevirt.io"
+	// LabelKubeVirtLauncher identifies virt-launcher pods.
+	LabelKubeVirtLauncher = "virt-launcher"
 
 	// MCSNodePort is the NodePort allocated inside the tenant cluster for MCS HTTP access.
 	// OVN-Kubernetes blocks ports 22623/22624 at the OVS datapath level, but allows

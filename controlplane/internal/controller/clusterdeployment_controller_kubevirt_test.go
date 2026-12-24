@@ -2,9 +2,16 @@ package controller
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
+	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/kubevirt"
+	hiveext "github.com/openshift/assisted-service/api/hiveextension/v1beta1"
+	hivev1 "github.com/openshift/hive/apis/hive/v1"
+
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -25,6 +32,21 @@ func TestKubeVirtDNSRequeue(t *testing.T) {
 				t.Fatalf("expected requeue after %s, got %s", test.requeueFor, result.RequeueAfter)
 			}
 		})
+	}
+}
+
+func TestGetClusterAdditionalManifestRefsIncludesTenantIngress(t *testing.T) {
+	cluster := &clusterv1.Cluster{
+		Spec: clusterv1.ClusterSpec{
+			InfrastructureRef: clusterv1.ContractVersionedObjectReference{Kind: "KubevirtCluster"},
+		},
+	}
+	acp := controlplanev1alpha3.OpenshiftAssistedControlPlane{}
+	clusterDeployment := hivev1.ClusterDeployment{}
+
+	refs := getClusterAdditionalManifestRefs(&clusterDeployment, acp, cluster)
+	if !slices.Contains(refs, hiveext.ManifestsConfigMapReference{Name: kubevirt.TenantIngressManifestsConfigMapName}) {
+		t.Fatalf("expected tenant ingress manifest reference in %#v", refs)
 	}
 }
 

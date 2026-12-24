@@ -22,19 +22,47 @@ import (
 
 	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
-	APIServiceNameSuffix     = "-api"
-	IngressServiceNameSuffix = "-ingress"
+	APIServiceNameSuffix                = "-api"
+	IngressServiceNameSuffix            = "-ingress"
+	TenantIngressManifestsConfigMapName = "kubevirt-tenant-ingress-manifests"
+	ingressHTTPSPortName                = "https"
 
 	tenantIngressNamespace = "openshift-ingress"
-	defaultRouterLabel     = "ingresscontroller.operator.openshift.io/deployment-ingresscontroller"
 )
+
+// GenerateTenantIngressNodePortServiceManifests configures the default guest
+// IngressController before the ingress operator first reconciles it. The
+// endpointPublishingStrategy is immutable after admission, so this must be a
+// day-0 installer manifest rather than a post-install patch.
+func GenerateTenantIngressNodePortServiceManifests() []ManifestEntry {
+	return []ManifestEntry{
+		{
+			Filename: "cluster-ingress-default-ingresscontroller.yaml",
+			Content: `apiVersion: operator.openshift.io/v1
+kind: IngressController
+metadata:
+  name: default
+  namespace: openshift-ingress-operator
+spec:
+  endpointPublishingStrategy:
+    type: NodePortService
+    nodePort:
+      protocol: TCP
+`,
+		},
+	}
+}
 
 // ServiceDNSConfig holds the values used by the DNS proxy to provide stable
 // name resolution for api/api-int and *.apps domains during and after
@@ -51,12 +79,12 @@ type ServiceDNSConfig struct {
 // 443 (for Route-based access where kubeconfig is rewritten to port 443), and
 // 30624 (MCS NodePort for day-2 worker ignition via the MCS proxy).
 //
-// The Ingress service exposes ports 443 (HTTPS) and 80 (HTTP) for tenant
-// cluster ingress traffic forwarded through the wildcard Route.
+// In bridge networking, the Ingress service exposes ports 443 and 80. In pod
+// networking, it exposes only HTTPS through the wildcard Route.
 //
-// API traffic selects control-plane VMs. Pod-network ingress traffic is backed
-// by controller-managed core Endpoints. Bridge networking retains its
-// control-plane selector.
+// API traffic selects control-plane VMs. Pod-network ingress traffic selects
+// all tenant virt-launcher pods; Kubernetes maintains their Endpoints. Bridge
+// networking retains its control-plane selector.
 func EnsureExternalAccessServices(
 	ctx context.Context,
 	c client.Client,
@@ -133,26 +161,53 @@ func EnsureExternalAccessServices(
 		}
 		ingressSvc.Spec.Type = corev1.ServiceTypeClusterIP
 		if IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
-			ingressSvc.Spec.Selector = nil
+			if isPodNetworkIngressSelector(ingressSvc.Spec.Selector) {
+				ingressSvc.Spec.Selector = map[string]string{
+					LabelCAPIClusterName: clusterName,
+					LabelKubeVirt:        LabelKubeVirtLauncher,
+				}
+				ingressSvc.Spec.Ports = []corev1.ServicePort{{
+					Name:       ingressHTTPSPortName,
+					Port:       443,
+					TargetPort: intstr.FromInt(ingressServiceTargetPort(ingressSvc, 443)),
+					Protocol:   corev1.ProtocolTCP,
+				}}
+			} else {
+				ingressSvc.Spec.Selector = nil
+				ingressSvc.Spec.Ports = []corev1.ServicePort{
+					{
+						Name:       ingressHTTPSPortName,
+						Port:       443,
+						TargetPort: intstr.FromInt(443),
+						Protocol:   corev1.ProtocolTCP,
+					},
+					{
+						Name:       "http",
+						Port:       80,
+						TargetPort: intstr.FromInt(80),
+						Protocol:   corev1.ProtocolTCP,
+					},
+				}
+			}
 		} else {
 			ingressSvc.Spec.Selector = map[string]string{
 				LabelCAPIClusterName: clusterName,
 				LabelCAPIRole:        "control-plane",
 			}
-		}
-		ingressSvc.Spec.Ports = []corev1.ServicePort{
-			{
-				Name:       "https",
-				Port:       443,
-				TargetPort: intstr.FromInt(443),
-				Protocol:   corev1.ProtocolTCP,
-			},
-			{
-				Name:       "http",
-				Port:       80,
-				TargetPort: intstr.FromInt(80),
-				Protocol:   corev1.ProtocolTCP,
-			},
+			ingressSvc.Spec.Ports = []corev1.ServicePort{
+				{
+					Name:       ingressHTTPSPortName,
+					Port:       443,
+					TargetPort: intstr.FromInt(443),
+					Protocol:   corev1.ProtocolTCP,
+				},
+				{
+					Name:       "http",
+					Port:       80,
+					TargetPort: intstr.FromInt(80),
+					Protocol:   corev1.ProtocolTCP,
+				},
+			}
 		}
 		if ingressSvc.Namespace == oacp.Namespace {
 			return controllerutil.SetOwnerReference(oacp, ingressSvc, c.Scheme())
@@ -164,105 +219,131 @@ func EnsureExternalAccessServices(
 	return dnsConfig, nil
 }
 
-// EnsureIngressServiceEndpoints publishes only the infra VM IPs that host
-// ready default tenant ingress routers. The Service intentionally has no
-// selector: a virt-launcher pod being ready does not mean the guest node runs
-// a router.
-func EnsureIngressServiceEndpoints(
+// EnsureIngressNodePortPassthrough points the infra ingress Service at the
+// guest router's HTTPS NodePort. The day-0 tenant manifest configures the
+// controller for NodePortService before admission. Kubernetes maintains the
+// Service backends from the selected virt-launcher pods, so CAPOA does not
+// write Endpoints or EndpointSlices. It returns the tenant router's HTTPS
+// NodePort, or zero while it is not ready.
+func EnsureIngressNodePortPassthrough(
 	ctx context.Context,
 	c client.Client,
-	tenantClient client.Reader,
+	tenantClient client.Client,
 	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
 	clusterName string,
 	namespace string,
-) error {
+) (int32, error) {
 	if !IsPodNetworking(oacp.Spec.Config.APIVIPs, oacp.Spec.Config.IngressVIPs) {
-		return nil
+		return 0, nil
 	}
 
-	routerPods := &corev1.PodList{}
-	if err := tenantClient.List(ctx, routerPods,
-		client.InNamespace(tenantIngressNamespace),
-		client.MatchingLabels{defaultRouterLabel: "default"},
-	); err != nil {
-		return fmt.Errorf("failed to list tenant ingress routers: %w", err)
+	nodePort, err := ensureTenantIngressNodePortService(ctx, tenantClient)
+	if err != nil {
+		return 0, err
+	}
+	if nodePort == 0 {
+		return 0, nil
 	}
 
-	nodeIPs := make(map[string]string)
-	nodes := &corev1.NodeList{}
-	if err := tenantClient.List(ctx, nodes); err != nil {
-		return fmt.Errorf("failed to list tenant nodes: %w", err)
-	}
-	for i := range nodes.Items {
-		for _, address := range nodes.Items[i].Status.Addresses {
-			if address.Type == corev1.NodeInternalIP && address.Address != "" {
-				nodeIPs[nodes.Items[i].Name] = address.Address
-				break
-			}
-		}
-	}
-
-	addresses := make([]corev1.EndpointAddress, 0, len(routerPods.Items))
-	seenIPs := make(map[string]struct{}, len(routerPods.Items))
-	for i := range routerPods.Items {
-		routerPod := &routerPods.Items[i]
-		if !isPodReady(routerPod) || routerPod.Spec.NodeName == "" {
-			continue
-		}
-		ip, found := nodeIPs[routerPod.Spec.NodeName]
-		if !found || ip == "" {
-			continue
-		}
-		if _, seen := seenIPs[ip]; seen {
-			continue
-		}
-		seenIPs[ip] = struct{}{}
-		addresses = append(addresses, corev1.EndpointAddress{IP: ip})
-	}
-
-	endpoints := &corev1.Endpoints{ //nolint:staticcheck // core Endpoints intentionally used for restricted endpoints admission.
+	ingressSvc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      clusterName + IngressServiceNameSuffix,
 			Namespace: namespace,
 		},
 	}
-	if _, err := controllerutil.CreateOrUpdate(ctx, c, endpoints, func() error {
-		endpoints.Labels = map[string]string{
-			LabelApp:             clusterName + "-ingress",
+	if _, err := controllerutil.CreateOrUpdate(ctx, c, ingressSvc, func() error {
+		ingressSvc.Spec.Selector = map[string]string{
 			LabelCAPIClusterName: clusterName,
+			LabelKubeVirt:        LabelKubeVirtLauncher,
 		}
-		if len(addresses) == 0 {
-			endpoints.Subsets = nil
-		} else {
-			endpoints.Subsets = []corev1.EndpointSubset{{ //nolint:staticcheck // core EndpointSubset intentionally used for restricted endpoints admission.
-				Addresses: addresses,
-				Ports: []corev1.EndpointPort{
-					{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP},
-					{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP},
-				},
-			}}
-		}
-		if endpoints.Namespace == oacp.Namespace {
-			return controllerutil.SetOwnerReference(oacp, endpoints, c.Scheme())
+		ingressSvc.Spec.Ports = []corev1.ServicePort{{
+			Name:       ingressHTTPSPortName,
+			Port:       443,
+			TargetPort: intstr.FromInt(int(nodePort)),
+			Protocol:   corev1.ProtocolTCP,
+		}}
+		if ingressSvc.Namespace == oacp.Namespace {
+			return controllerutil.SetOwnerReference(oacp, ingressSvc, c.Scheme())
 		}
 		return nil
 	}); err != nil {
-		return fmt.Errorf("failed to ensure ingress Endpoints: %w", err)
+		return 0, fmt.Errorf("failed to configure ingress NodePort passthrough: %w", err)
 	}
 
-	return nil
+	if err := DeleteTenantIngressRoutes(ctx, c, clusterName, namespace); err != nil {
+		return 0, err
+	}
+	return nodePort, nil
 }
 
-func isPodReady(pod *corev1.Pod) bool {
-	if pod.Status.Phase != corev1.PodRunning {
-		return false
+func ensureTenantIngressNodePortService(ctx context.Context, tenantClient client.Client) (int32, error) {
+	log := ctrl.LoggerFrom(ctx)
+	ingressController := &unstructured.Unstructured{}
+	ingressController.SetGroupVersionKind(ingressControllerGVK)
+	if err := tenantClient.Get(ctx, types.NamespacedName{
+		Name:      "default",
+		Namespace: "openshift-ingress-operator",
+	}, ingressController); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("failed to get tenant default IngressController: %w", err)
 	}
-	for _, condition := range pod.Status.Conditions {
-		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-			return true
+
+	strategyType, _, _ := unstructured.NestedString(ingressController.Object, "spec", "endpointPublishingStrategy", "type")
+	if strategyType != "NodePortService" {
+		log.V(1).Info(
+			"tenant default IngressController does not request NodePortService",
+			"strategy", strategyType,
+		)
+		return 0, nil
+	}
+
+	statusStrategyType, _, _ := unstructured.NestedString(
+		ingressController.Object,
+		"status",
+		"endpointPublishingStrategy",
+		"type",
+	)
+	if statusStrategyType != "NodePortService" {
+		log.V(1).Info(
+			"tenant default IngressController has not admitted NodePortService yet",
+			"strategy", statusStrategyType,
+		)
+		return 0, nil
+	}
+
+	routerService := &corev1.Service{}
+	if err := tenantClient.Get(ctx, types.NamespacedName{
+		Name:      "router-nodeport-default",
+		Namespace: tenantIngressNamespace,
+	}, routerService); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("failed to get tenant default ingress NodePort Service: %w", err)
+	}
+	for _, port := range routerService.Spec.Ports {
+		if port.Name == ingressHTTPSPortName && port.NodePort > 0 {
+			return port.NodePort, nil
 		}
 	}
-	return false
+	return 0, nil
+}
+
+func isPodNetworkIngressSelector(selector map[string]string) bool {
+	return selector != nil &&
+		selector[LabelCAPIClusterName] != "" &&
+		selector[LabelKubeVirt] == LabelKubeVirtLauncher
+}
+
+func ingressServiceTargetPort(service *corev1.Service, defaultPort int) int {
+	for _, port := range service.Spec.Ports {
+		if port.Name == ingressHTTPSPortName {
+			return port.TargetPort.IntValue()
+		}
+	}
+	return defaultPort
 }
 
 // GetServiceClusterIP returns the ClusterIP of a named Service, or empty string if not found.

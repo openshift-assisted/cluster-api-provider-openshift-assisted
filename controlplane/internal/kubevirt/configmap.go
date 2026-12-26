@@ -197,6 +197,20 @@ func ensurePodNetworkingManifests(
 	}
 
 	if podNet {
+		tenantIngressManifests := GenerateTenantIngressNodePortServiceManifests()
+		if len(tenantIngressManifests) > 0 {
+			if err := ensureManifestsConfigMap(
+				ctx,
+				c,
+				oacp,
+				TenantIngressManifestsConfigMapName,
+				tenantIngressManifests,
+			); err != nil {
+				return nil, fmt.Errorf("failed to create tenant ingress manifests ConfigMap: %w", err)
+			}
+			refs = append(refs, hiveext.ManifestsConfigMapReference{Name: TenantIngressManifestsConfigMapName})
+		}
+
 		mcsManifests := GenerateMCSNodePortManifests()
 		if len(mcsManifests) > 0 {
 			if err := ensureManifestsConfigMap(ctx, c, oacp, MCSManifestsConfigName, mcsManifests); err != nil {

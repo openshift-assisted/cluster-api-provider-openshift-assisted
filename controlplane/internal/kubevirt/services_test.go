@@ -10,7 +10,10 @@ import (
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/kubevirt"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -69,7 +72,7 @@ var _ = Describe("EnsureExternalAccessServices", func() {
 		Expect(ingressSvc.Spec.Ports).To(HaveLen(2))
 	})
 
-	It("should use a selectorless ingress Service for pod networking", func() {
+	It("should keep the initial pod-network ingress Service selectorless until NodePort passthrough is ready", func() {
 		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
 
 		_, err := kubevirt.EnsureExternalAccessServices(ctx, fakeClient, oacp, "test-cluster", "test-ns")
@@ -85,6 +88,7 @@ var _ = Describe("EnsureExternalAccessServices", func() {
 		err = fakeClient.Get(ctx, client.ObjectKey{Name: "test-cluster-ingress", Namespace: "test-ns"}, ingressSvc)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ingressSvc.Spec.Selector).To(BeEmpty())
+		Expect(ingressSvc.Spec.Ports).To(HaveLen(2))
 	})
 
 	It("should retain the control-plane ingress selector for bridge networking", func() {
@@ -101,6 +105,60 @@ var _ = Describe("EnsureExternalAccessServices", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ingressSvc.Spec.Selector["cluster.x-k8s.io/cluster-name"]).To(Equal("test-cluster"))
 		Expect(ingressSvc.Spec.Selector["cluster.x-k8s.io/role"]).To(Equal("control-plane"))
+		Expect(ingressSvc.Spec.Ports).To(HaveLen(2))
+	})
+
+	It("should preserve a legacy selectorless pod-network Service until NodePort passthrough is ready", func() {
+		legacyService := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "test-cluster-ingress",
+				Namespace:       "test-ns",
+				ResourceVersion: "1",
+			},
+			Spec: corev1.ServiceSpec{
+				Ports: []corev1.ServicePort{
+					{Name: "https", Port: 443},
+					{Name: "http", Port: 80},
+				},
+			},
+		}
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp, legacyService).Build()
+
+		_, err := kubevirt.EnsureExternalAccessServices(ctx, fakeClient, oacp, "test-cluster", "test-ns")
+		Expect(err).NotTo(HaveOccurred())
+
+		ingressSvc := &corev1.Service{}
+		err = fakeClient.Get(ctx, client.ObjectKey{Name: "test-cluster-ingress", Namespace: "test-ns"}, ingressSvc)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ingressSvc.Spec.Selector).To(BeEmpty())
+		Expect(ingressSvc.Spec.Ports).To(HaveLen(2))
+	})
+
+	It("should preserve a configured pod-network HTTPS NodePort target", func() {
+		nodePortService := legacyIngressService()
+		nodePortService.Spec.Selector = map[string]string{
+			"cluster.x-k8s.io/cluster-name": "test-cluster",
+			"kubevirt.io":                   "virt-launcher",
+		}
+		nodePortService.Spec.Ports = []corev1.ServicePort{{
+			Name:       "https",
+			Port:       443,
+			TargetPort: intstr.FromInt(31234),
+		}}
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp, nodePortService).Build()
+
+		_, err := kubevirt.EnsureExternalAccessServices(ctx, fakeClient, oacp, "test-cluster", "test-ns")
+		Expect(err).NotTo(HaveOccurred())
+
+		ingressSvc := &corev1.Service{}
+		err = fakeClient.Get(ctx, client.ObjectKey{Name: "test-cluster-ingress", Namespace: "test-ns"}, ingressSvc)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ingressSvc.Spec.Selector).To(Equal(map[string]string{
+			"cluster.x-k8s.io/cluster-name": "test-cluster",
+			"kubevirt.io":                   "virt-launcher",
+		}))
+		Expect(ingressSvc.Spec.Ports).To(HaveLen(1))
+		Expect(ingressSvc.Spec.Ports[0].TargetPort.IntValue()).To(Equal(31234))
 	})
 
 	It("should be idempotent on re-creation", func() {
@@ -113,84 +171,277 @@ var _ = Describe("EnsureExternalAccessServices", func() {
 		Expect(err).NotTo(HaveOccurred())
 	})
 
-	It("should create ingress Endpoints only for nodes with ready tenant routers", func() {
-		ctx := context.Background()
-		scheme := runtime.NewScheme()
+})
+
+var _ = Describe("EnsureIngressNodePortPassthrough", func() {
+	var (
+		ctx          context.Context
+		scheme       *runtime.Scheme
+		infraClient  client.Client
+		tenantClient client.Client
+		oacp         *controlplanev1alpha3.OpenshiftAssistedControlPlane
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		scheme = runtime.NewScheme()
 		utilruntime.Must(corev1.AddToScheme(scheme))
 		utilruntime.Must(controlplanev1alpha3.AddToScheme(scheme))
-		infraClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
-		tenantClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-			tenantNode("router-node", "10.128.1.10"),
-			tenantNode("idle-node", "10.128.1.11"),
-			tenantRouterPod("router-ready", "router-node", true),
-			tenantRouterPod("router-unready", "idle-node", false),
+		ingressControllerSchemeBuilder := runtime.NewSchemeBuilder(func(s *runtime.Scheme) error {
+			s.AddKnownTypeWithName(
+				schema.GroupVersionKind{Group: "operator.openshift.io", Version: "v1", Kind: "IngressController"},
+				&unstructured.Unstructured{},
+			)
+			s.AddKnownTypeWithName(
+				schema.GroupVersionKind{Group: "operator.openshift.io", Version: "v1", Kind: "IngressControllerList"},
+				&unstructured.UnstructuredList{},
+			)
+			return nil
+		})
+		utilruntime.Must(ingressControllerSchemeBuilder.AddToScheme(scheme))
+
+		oacp = &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "test-ns",
+				UID:       "test-uid",
+			},
+			Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+				Config: controlplanev1alpha3.OpenshiftAssistedControlPlaneConfigSpec{
+					BaseDomain: "apps.mgmt.example.com",
+				},
+			},
+		}
+		infraClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			oacp,
+			legacyIngressService(),
 		).Build()
-
-		_, err := kubevirt.EnsureExternalAccessServices(ctx, infraClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-		err = kubevirt.EnsureIngressServiceEndpoints(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-
-		endpoints := &corev1.Endpoints{} //nolint:staticcheck // core Endpoints intentionally used for restricted endpoints admission.
-		err = infraClient.Get(ctx, client.ObjectKey{Name: "test-cluster-ingress", Namespace: "test-ns"}, endpoints)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(endpoints.Subsets).To(HaveLen(1))
-		Expect(endpoints.Subsets[0].Addresses).To(Equal([]corev1.EndpointAddress{{IP: "10.128.1.10"}}))
-		Expect(endpoints.Subsets[0].Ports).To(Equal([]corev1.EndpointPort{
-			{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP},
-			{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP},
-		}))
+		tenantIngressController := tenantIngressController("NodePortService")
+		tenantClient = fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(tenantIngressController).
+			WithObjects(
+				tenantIngressController,
+				tenantRouterNodePortService(31234),
+			).Build()
 	})
 
-	It("should remove stale ingress Endpoints when no tenant router is ready", func() {
-		ctx := context.Background()
-		scheme := runtime.NewScheme()
-		utilruntime.Must(corev1.AddToScheme(scheme))
-		utilruntime.Must(controlplanev1alpha3.AddToScheme(scheme))
-		infraClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
-		tenantClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-			tenantNode("idle-node", "10.128.1.11"),
-			tenantRouterPod("router-unready", "idle-node", false),
-		).Build()
+	It("configures the guest NodePort and infra HTTPS Service selector", func() {
+		nodePort, err := kubevirt.EnsureIngressNodePortPassthrough(
+			ctx,
+			infraClient,
+			tenantClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodePort).To(Equal(int32(31234)))
 
-		_, err := kubevirt.EnsureExternalAccessServices(ctx, infraClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-		err = kubevirt.EnsureIngressServiceEndpoints(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
+		ingressController := &unstructured.Unstructured{}
+		ingressController.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   "operator.openshift.io",
+			Version: "v1",
+			Kind:    "IngressController",
+		})
+		Expect(tenantClient.Get(ctx, client.ObjectKey{
+			Name:      "default",
+			Namespace: "openshift-ingress-operator",
+		}, ingressController)).To(Succeed())
+		strategyType, _, _ := unstructured.NestedString(
+			ingressController.Object,
+			"spec",
+			"endpointPublishingStrategy",
+			"type",
+		)
+		Expect(strategyType).To(Equal("NodePortService"))
+		statusStrategyType, _, _ := unstructured.NestedString(
+			ingressController.Object,
+			"status",
+			"endpointPublishingStrategy",
+			"type",
+		)
+		Expect(statusStrategyType).To(Equal("NodePortService"))
 
-		endpoints := &corev1.Endpoints{} //nolint:staticcheck // core Endpoints intentionally used for restricted endpoints admission.
-		err = infraClient.Get(ctx, client.ObjectKey{Name: "test-cluster-ingress", Namespace: "test-ns"}, endpoints)
+		ingressSvc := &corev1.Service{}
+		Expect(infraClient.Get(ctx, client.ObjectKey{
+			Name:      "test-cluster-ingress",
+			Namespace: "test-ns",
+		}, ingressSvc)).To(Succeed())
+		Expect(ingressSvc.Spec.Selector).To(Equal(map[string]string{
+			"cluster.x-k8s.io/cluster-name": "test-cluster",
+			"kubevirt.io":                   "virt-launcher",
+		}))
+		Expect(ingressSvc.Spec.Ports).To(HaveLen(1))
+		Expect(ingressSvc.Spec.Ports[0].TargetPort.IntValue()).To(Equal(31234))
+	})
+
+	It("does not migrate an admitted HostNetwork controller", func() {
+		tenantIngressController := tenantIngressController("HostNetwork")
+		tenantClient = fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(tenantIngressController).
+			WithObjects(tenantIngressController).
+			Build()
+
+		nodePort, err := kubevirt.EnsureIngressNodePortPassthrough(
+			ctx,
+			infraClient,
+			tenantClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+		)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(endpoints.Subsets).To(BeEmpty())
+		Expect(nodePort).To(Equal(int32(0)))
+
+		ingressController := &unstructured.Unstructured{}
+		ingressController.SetGroupVersionKind(ingressControllerGVK)
+		Expect(tenantClient.Get(ctx, client.ObjectKey{
+			Name:      "default",
+			Namespace: "openshift-ingress-operator",
+		}, ingressController)).To(Succeed())
+		specStrategyType, _, _ := unstructured.NestedString(
+			ingressController.Object,
+			"spec",
+			"endpointPublishingStrategy",
+			"type",
+		)
+		statusStrategyType, _, _ := unstructured.NestedString(
+			ingressController.Object,
+			"status",
+			"endpointPublishingStrategy",
+			"type",
+		)
+		Expect(specStrategyType).To(Equal("HostNetwork"))
+		Expect(statusStrategyType).To(Equal("HostNetwork"))
+
+		ingressSvc := &corev1.Service{}
+		Expect(infraClient.Get(ctx, client.ObjectKey{
+			Name:      "test-cluster-ingress",
+			Namespace: "test-ns",
+		}, ingressSvc)).To(Succeed())
+		Expect(ingressSvc.Spec.Selector).To(BeEmpty())
+		Expect(ingressSvc.Spec.Ports).To(HaveLen(2))
+	})
+
+	It("does not change bridge networking", func() {
+		bridgeOACP := oacp.DeepCopy()
+		bridgeOACP.Spec.Config.APIVIPs = []string{"192.0.2.10"}
+		bridgeOACP.Spec.Config.IngressVIPs = []string{"192.0.2.11"}
+
+		nodePort, err := kubevirt.EnsureIngressNodePortPassthrough(
+			ctx,
+			infraClient,
+			tenantClient,
+			bridgeOACP,
+			"test-cluster",
+			"test-ns",
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodePort).To(Equal(int32(0)))
+
+		ingressSvc := &corev1.Service{}
+		Expect(infraClient.Get(ctx, client.ObjectKey{
+			Name:      "test-cluster-ingress",
+			Namespace: "test-ns",
+		}, ingressSvc)).To(Succeed())
+		Expect(ingressSvc.Spec.Selector).To(BeEmpty())
+		Expect(ingressSvc.Spec.Ports).To(HaveLen(2))
+	})
+
+	It("waits when NodePortService has not been admitted", func() {
+		tenantIngressController := tenantIngressControllerStrategies("NodePortService", "HostNetwork")
+		tenantClient = fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(tenantIngressController).
+			WithObjects(
+				tenantIngressController,
+				tenantRouterNodePortService(31234),
+			).Build()
+
+		nodePort, err := kubevirt.EnsureIngressNodePortPassthrough(
+			ctx,
+			infraClient,
+			tenantClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodePort).To(Equal(int32(0)))
+
+		ingressController := &unstructured.Unstructured{}
+		ingressController.SetGroupVersionKind(ingressControllerGVK)
+		Expect(tenantClient.Get(ctx, client.ObjectKey{
+			Name:      "default",
+			Namespace: "openshift-ingress-operator",
+		}, ingressController)).To(Succeed())
+		statusStrategyType, _, _ := unstructured.NestedString(
+			ingressController.Object,
+			"status",
+			"endpointPublishingStrategy",
+			"type",
+		)
+		Expect(statusStrategyType).To(Equal("HostNetwork"))
 	})
 })
 
-func tenantNode(name, ip string) *corev1.Node {
-	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Status: corev1.NodeStatus{
-			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}},
+var _ = Describe("GenerateTenantIngressNodePortServiceManifests", func() {
+	It("configures the default controller before admission", func() {
+		manifests := kubevirt.GenerateTenantIngressNodePortServiceManifests()
+		Expect(manifests).To(HaveLen(1))
+		Expect(manifests[0].Filename).To(Equal("cluster-ingress-default-ingresscontroller.yaml"))
+		Expect(manifests[0].Content).To(ContainSubstring("kind: IngressController"))
+		Expect(manifests[0].Content).To(ContainSubstring("name: default"))
+		Expect(manifests[0].Content).To(ContainSubstring("type: NodePortService"))
+		Expect(manifests[0].Content).To(ContainSubstring("protocol: TCP"))
+	})
+})
+
+func legacyIngressService() *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-cluster-ingress",
+			Namespace:       "test-ns",
+			ResourceVersion: "1",
+		},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{
+				{Name: "https", Port: 443},
+				{Name: "http", Port: 80},
+			},
 		},
 	}
 }
 
-func tenantRouterPod(name, nodeName string, ready bool) *corev1.Pod {
-	conditionStatus := corev1.ConditionFalse
-	if ready {
-		conditionStatus = corev1.ConditionTrue
-	}
-	return &corev1.Pod{
+func tenantIngressController(strategyType string) *unstructured.Unstructured {
+	return tenantIngressControllerStrategies(strategyType, strategyType)
+}
+
+func tenantIngressControllerStrategies(specStrategyType, statusStrategyType string) *unstructured.Unstructured {
+	ingressController := &unstructured.Unstructured{}
+	ingressController.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   "operator.openshift.io",
+		Version: "v1",
+		Kind:    "IngressController",
+	})
+	ingressController.SetName("default")
+	ingressController.SetNamespace("openshift-ingress-operator")
+	Expect(unstructured.SetNestedField(ingressController.Object, specStrategyType, "spec", "endpointPublishingStrategy", "type"))
+	Expect(unstructured.SetNestedField(ingressController.Object, statusStrategyType, "status", "endpointPublishingStrategy", "type"))
+	return ingressController
+}
+
+func tenantRouterNodePortService(nodePort int32) *corev1.Service {
+	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
+			Name:      "router-nodeport-default",
 			Namespace: "openshift-ingress",
-			Labels: map[string]string{
-				"ingresscontroller.operator.openshift.io/deployment-ingresscontroller": "default",
-			},
 		},
-		Spec: corev1.PodSpec{NodeName: nodeName},
-		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: conditionStatus}},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{{
+				Name:     "https",
+				Port:     443,
+				NodePort: nodePort,
+			}},
 		},
 	}
 }

@@ -18,8 +18,12 @@ package kubevirt
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -30,7 +34,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	capiutil "sigs.k8s.io/cluster-api/util"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -48,14 +56,31 @@ func GetJobImage(resolvedCliImage string) string {
 }
 
 const (
-	RHCOSGoldenPVCReadyAnnotation = "capoa.openshift.io/rhcos-golden-pvc"
-	RHCOSGoldenPVCNamePrefix      = "rhcos-golden-"
-	RHCOSGoldenPVCDefaultSize     = "30Gi"
-	RHCOSURLConfigMapName         = "capoa-rhcos-url"
-	RHCOSURLJobNamePrefix         = "rhcos-url-resolve-"
-	RHCOSURLConfigMapKey          = "qcow2-url"
+	RHCOSGoldenPVCReadyAnnotation     = "capoa.openshift.io/rhcos-golden-pvc"
+	RHCOSGoldenPVCNamespaceAnnotation = "capoa.openshift.io/rhcos-golden-pvc-namespace"
+	RHCOSGoldenPVCNamePrefix          = "rhcos-golden-"
+	RHCOSGoldenPVCDefaultSize         = "30Gi"
+	RHCOSURLConfigMapName             = "capoa-rhcos-url"
+	RHCOSURLJobNamePrefix             = "rhcos-url-resolve-"
+	RHCOSURLConfigMapKey              = "rhcos-url"
+	RHCOSMachineImageConfigMapKey     = "machine-image"
 
 	RHCOSImportJobNamePrefix = "rhcos-import-"
+
+	RHCOSGoldenPVCReadyDataAnnotation        = "capoa.openshift.io/rhcos-ready"
+	RHCOSGoldenPVCReadyArtifactIDAnnotation  = "capoa.openshift.io/rhcos-ready-artifact-id"
+	RHCOSGoldenPVCTargetNameAnnotation       = "capoa.openshift.io/rhcos-golden-pvc-target"
+	RHCOSGoldenPVCTargetNamespaceAnnotation  = "capoa.openshift.io/rhcos-golden-pvc-target-namespace"
+	RHCOSGoldenPVCTargetArtifactIDAnnotation = "capoa.openshift.io/rhcos-golden-pvc-target-artifact-id"
+	RHCOSGoldenPVCTargetReleaseIDAnnotation  = "capoa.openshift.io/rhcos-release-identity"
+	RHCOSGoldenPVCReadyReleaseIDAnnotation   = "capoa.openshift.io/rhcos-ready-release-identity"
+	RHCOSGoldenPVCArtifactIDAnnotation       = "capoa.openshift.io/rhcos-artifact-id"
+	RHCOSGoldenPVCArtifactAnnotation         = "capoa.openshift.io/rhcos-machine-image"
+	RHCOSGoldenPVCArtifactURLAnnotation      = "capoa.openshift.io/rhcos-url"
+
+	RHCOSJobReleaseIdentityAnnotation = "capoa.openshift.io/release-identity"
+	RHCOSJobArtifactIDAnnotation      = "capoa.openshift.io/artifact-id"
+	RHCOSJobTargetPVCAnnotation       = "capoa.openshift.io/target-pvc"
 
 	jobFailedCooldownAnnotation = "capoa.openshift.io/last-job-failure"
 	jobFailedCooldown           = 5 * time.Minute
@@ -80,15 +105,56 @@ const (
 	cdiDeploymentName      = "cdi-deployment"
 	cdiDeploymentNamespace = "openshift-cnv"
 	cdiImporterImageEnvVar = "IMPORTER_IMAGE"
+
+	kubevirtInfraGroup             = "infrastructure.cluster.x-k8s.io"
+	kubevirtMachineTemplateKind    = "KubevirtMachineTemplate"
+	kubevirtMachineTemplateVersion = "v1alpha1"
 )
 
-// GoldenPVCName returns the name of the golden PVC for a given OCP version.
-func GoldenPVCName(version string) string {
+type RHCOSArtifact struct {
+	MachineImage string `json:"machineImage"`
+	URL          string `json:"url"`
+}
+
+// GoldenPVCName returns a Kubernetes-safe content-addressed name for the golden
+// PVC. OCP major.minor remains useful for operators, while the bounded artifact
+// key prevents a later z-stream from silently consuming a different RHCOS image.
+func GoldenPVCName(version, artifactID string) string {
+	return RHCOSGoldenPVCNamePrefix + majorMinorVersionKey(version) + "-" + shortResourceKey(artifactID)
+}
+
+func boundedResourceKey(identity string) string {
+	return resourceKey(identity, 32)
+}
+
+func shortResourceKey(identity string) string {
+	return resourceKey(identity, 5)
+}
+
+func resourceKey(identity string, length int) string {
+	digest := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(digest[:])[:length]
+}
+
+func rhcosURLConfigMapName(releaseID string) string {
+	return RHCOSURLConfigMapName + "-" + boundedResourceKey(releaseID)
+}
+
+func rhcosURLResolveJobName(releaseID string) string {
+	return RHCOSURLJobNamePrefix + boundedResourceKey(releaseID)
+}
+
+func rhcosImportJobName(version, artifactID string) string {
+	return RHCOSImportJobNamePrefix + majorMinorVersionKey(version) + "-" + shortResourceKey(artifactID)
+}
+
+func majorMinorVersionKey(version string) string {
 	majorMinor := extractMajorMinor(version)
-	if majorMinor == "" {
-		return RHCOSGoldenPVCNamePrefix + version
+	versionKey := version
+	if majorMinor != "" {
+		versionKey = majorMinor
 	}
-	return RHCOSGoldenPVCNamePrefix + majorMinor
+	return strings.ReplaceAll(versionKey, ".", "-")
 }
 
 // EnsureRHCOSGoldenPVC provisions a golden PVC containing the RHCOS disk image.
@@ -100,7 +166,7 @@ func GoldenPVCName(version string) string {
 //     qcow2 disk, and converts it to raw format using qemu-img (from the CDI importer
 //     image, resolved dynamically from the running CNV installation).
 //
-// Returns true when the golden PVC is ready (import Job succeeded).
+// Returns true when the golden PVC contains the requested RHCOS artifact.
 func EnsureRHCOSGoldenPVC(
 	ctx context.Context,
 	c client.Client,
@@ -113,32 +179,46 @@ func EnsureRHCOSGoldenPVC(
 ) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 
-	if oacp.Annotations != nil && oacp.Annotations[RHCOSGoldenPVCReadyAnnotation] != "" {
-		return true, nil
-	}
-
 	majorMinor := extractMajorMinor(oacp.Spec.DistributionVersion)
 	if majorMinor == "" {
 		return false, fmt.Errorf("cannot extract major.minor from version %q", oacp.Spec.DistributionVersion)
 	}
-
-	pvcName := GoldenPVCName(oacp.Spec.DistributionVersion)
 	namespace := infraNamespace
 
-	// Step 1: Resolve the RHCOS ociarchive download URL from the release payload
-	rhcosURL, err := ensureRHCOSURLResolved(ctx, infraClient, namespace, majorMinor, releaseImage, pullSecretName, resolvedCliImage)
+	releaseID, err := imageIdentityID(releaseImage)
+	if err != nil {
+		return false, fmt.Errorf("cannot identify release image %q: %w", releaseImage, err)
+	}
+	if err := ensureGoldenPVCSelectionRequest(ctx, c, oacp, releaseID); err != nil {
+		return false, err
+	}
+	artifact, err := ensureRHCOSArtifactResolved(
+		ctx, infraClient, namespace, releaseID, releaseImage, pullSecretName, resolvedCliImage,
+	)
 	if err != nil {
 		return false, err
 	}
-	if rhcosURL == "" {
+	if artifact == nil {
 		return false, nil
+	}
+	if artifact.MachineImage == "" || artifact.URL == "" {
+		return false, fmt.Errorf("resolved RHCOS artifact is incomplete: %+v", *artifact)
+	}
+
+	artifactID, err := imageIdentityID(artifact.MachineImage)
+	if err != nil {
+		return false, fmt.Errorf("cannot identify RHCOS machine image %q: %w", artifact.MachineImage, err)
+	}
+	pvcName := GoldenPVCName(oacp.Spec.DistributionVersion, artifactID)
+	if err := persistGoldenPVCTarget(ctx, c, oacp, namespace, pvcName, artifactID, releaseID); err != nil {
+		return false, err
 	}
 
 	// Step 2: Create the golden PVC
 	pvc := &corev1.PersistentVolumeClaim{}
 	err = infraClient.Get(ctx, client.ObjectKey{Name: pvcName, Namespace: namespace}, pvc)
 	if errors.IsNotFound(err) {
-		pvc = buildGoldenPVC(pvcName, namespace, oacp)
+		pvc = buildGoldenPVC(pvcName, namespace, artifact, artifactID, oacp)
 		if createErr := infraClient.Create(ctx, pvc); createErr != nil {
 			if errors.IsAlreadyExists(createErr) {
 				return false, nil
@@ -151,21 +231,64 @@ func EnsureRHCOSGoldenPVC(
 	if err != nil {
 		return false, fmt.Errorf("failed to check golden PVC: %w", err)
 	}
+	if isGoldenPVCReady(pvc, artifactID) {
+		if err := finalizeReadyGoldenPVC(ctx, c, oacp, namespace, pvcName, artifactID, releaseID); err != nil {
+			return false, err
+		}
+		log.Info("reusing ready RHCOS golden PVC", "name", pvcName, "artifactID", artifactID)
+		return true, nil
+	}
+	if pvc.Annotations[RHCOSGoldenPVCArtifactIDAnnotation] != "" &&
+		pvc.Annotations[RHCOSGoldenPVCArtifactIDAnnotation] != artifactID {
+		return false, fmt.Errorf(
+			"golden PVC %s/%s contains RHCOS artifact %s, but the requested artifact is %s",
+			namespace, pvcName, pvc.Annotations[RHCOSGoldenPVCArtifactIDAnnotation], artifactID,
+		)
+	}
 
-	// Step 3: Create/check the import Job
-	jobName := RHCOSImportJobNamePrefix + majorMinor
+	return ensureRHCOSImportJob(
+		ctx, infraClient, c, oacp, pvc, artifact, namespace, pvcName, artifactID, releaseID,
+	)
+}
+
+func validateRHCOSImportJobTarget(job *batchv1.Job, pvcName, artifactID string) error {
+	if job.Annotations[RHCOSJobTargetPVCAnnotation] != pvcName {
+		return fmt.Errorf("target PVC is %q, expected %q", job.Annotations[RHCOSJobTargetPVCAnnotation], pvcName)
+	}
+	if job.Annotations[RHCOSJobArtifactIDAnnotation] != artifactID {
+		return fmt.Errorf("artifact ID is %q, expected %q", job.Annotations[RHCOSJobArtifactIDAnnotation], artifactID)
+	}
+	return nil
+}
+
+func ensureRHCOSImportJob(
+	ctx context.Context,
+	infraClient client.Client,
+	managementClient client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	pvc *corev1.PersistentVolumeClaim,
+	artifact *RHCOSArtifact,
+	namespace string,
+	pvcName string,
+	artifactID string,
+	releaseID string,
+) (bool, error) {
+	log := ctrl.LoggerFrom(ctx)
+	jobName := rhcosImportJobName(oacp.Spec.DistributionVersion, artifactID)
 	existingJob := &batchv1.Job{}
-	err = infraClient.Get(ctx, client.ObjectKey{Name: jobName, Namespace: namespace}, existingJob)
+	err := infraClient.Get(ctx, client.ObjectKey{Name: jobName, Namespace: namespace}, existingJob)
 	if err == nil {
+		if err := validateRHCOSImportJobTarget(existingJob, pvcName, artifactID); err != nil {
+			return false, fmt.Errorf("invalid RHCOS import Job %s/%s: %w", namespace, jobName, err)
+		}
 		if existingJob.Status.Succeeded > 0 {
-			log.Info("RHCOS golden PVC ready", "name", pvcName)
-			if oacp.Annotations == nil {
-				oacp.Annotations = make(map[string]string)
+			if err := markGoldenPVCReady(ctx, infraClient, pvc, artifact, artifactID); err != nil {
+				return false, err
 			}
-			oacp.Annotations[RHCOSGoldenPVCReadyAnnotation] = pvcName
-			if updateErr := c.Update(ctx, oacp); updateErr != nil {
-				return false, fmt.Errorf("failed to persist golden PVC annotation: %w", updateErr)
+			if err := finalizeReadyGoldenPVC(ctx, managementClient, oacp, namespace, pvcName, artifactID, releaseID); err != nil {
+				return false, err
 			}
+			log.Info("RHCOS golden PVC ready", "name", pvcName, "artifactID", artifactID)
 			return true, nil
 		}
 		if existingJob.Status.Failed > 0 {
@@ -174,9 +297,13 @@ func EnsureRHCOSGoldenPVC(
 				return false, nil
 			}
 			log.Info("RHCOS import Job failed, deleting for retry", "job", jobName)
-			_ = infraClient.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground))
+			if err := infraClient.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !errors.IsNotFound(err) {
+				return false, fmt.Errorf("failed to delete failed RHCOS import Job: %w", err)
+			}
 			setJobFailureCooldown(oacp)
-			_ = c.Update(ctx, oacp)
+			if err := managementClient.Update(ctx, oacp); err != nil {
+				return false, fmt.Errorf("failed to persist RHCOS import Job failure cooldown: %w", err)
+			}
 			return false, nil
 		}
 		log.V(1).Info("RHCOS import Job still running", "job", jobName)
@@ -186,19 +313,361 @@ func EnsureRHCOSGoldenPVC(
 		return false, fmt.Errorf("failed to check RHCOS import Job: %w", err)
 	}
 
-	importImage, imgErr := resolveRHCOSImportImage(ctx, infraClient)
+	importImage, imgErr := resolveRHCOSImportImage(ctx, infraClient, managementClient)
 	if imgErr != nil {
 		return false, fmt.Errorf("failed to resolve CDI importer image: %w", imgErr)
 	}
-	job := buildRHCOSImportJob(jobName, namespace, pvcName, rhcosURL, importImage)
+	job := buildRHCOSImportJob(jobName, namespace, pvcName, artifactID, artifact.URL, importImage)
 	if err := infraClient.Create(ctx, job); err != nil {
 		if errors.IsAlreadyExists(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to create RHCOS import Job: %w", err)
 	}
-	log.Info("created RHCOS import Job", "job", jobName, "url", rhcosURL)
+	log.Info("created RHCOS import Job", "job", jobName, "url", artifact.URL, "artifactID", artifactID)
 	return false, nil
+}
+
+func finalizeReadyGoldenPVC(
+	ctx context.Context,
+	c client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	namespace string,
+	pvcName string,
+	artifactID string,
+	releaseID string,
+) error {
+	if err := ensureGoldenPVCSourceOnMachineTemplates(ctx, c, oacp, namespace, pvcName); err != nil {
+		return err
+	}
+	return persistGoldenPVCAnnotation(ctx, c, oacp, namespace, pvcName, artifactID, releaseID)
+}
+
+var algorithmBitSize = map[string]int{
+	"sha256": 256,
+	"sha384": 384,
+	"sha512": 512,
+}
+
+func imageIdentityID(image string) (string, error) {
+	trimmedImage := strings.TrimSpace(image)
+	if trimmedImage == "" {
+		return "", fmt.Errorf("image reference is empty")
+	}
+
+	digestSeparator := strings.LastIndex(trimmedImage, "@")
+	if digestSeparator < 0 || digestSeparator == len(trimmedImage)-1 {
+		return "", fmt.Errorf("image reference must contain an immutable digest")
+	}
+	algorithm, digest, found := strings.Cut(trimmedImage[digestSeparator+1:], ":")
+	if !found || digest == "" {
+		return "", fmt.Errorf("image digest must be in <algorithm>:<digest> format")
+	}
+	decodedDigest, err := hex.DecodeString(digest)
+	if err != nil {
+		return "", fmt.Errorf("image digest %s:%s is not valid hex", algorithm, digest)
+	}
+	switch algorithm {
+	case "sha256", "sha384", "sha512":
+		if len(decodedDigest)*8 != algorithmBitSize[algorithm] {
+			return "", fmt.Errorf("image digest %s:%s has the wrong length", algorithm, digest)
+		}
+	default:
+		return "", fmt.Errorf("unsupported image digest algorithm %q", algorithm)
+	}
+	return algorithm + "-" + digest, nil
+}
+
+func isGoldenPVCReady(pvc *corev1.PersistentVolumeClaim, artifactID string) bool {
+	return pvc.Annotations[RHCOSGoldenPVCReadyDataAnnotation] == "true" &&
+		pvc.Annotations[RHCOSGoldenPVCArtifactIDAnnotation] == artifactID
+}
+
+func markGoldenPVCReady(
+	ctx context.Context,
+	infraClient client.Client,
+	pvc *corev1.PersistentVolumeClaim,
+	artifact *RHCOSArtifact,
+	artifactID string,
+) error {
+	patch := client.MergeFrom(pvc.DeepCopy())
+	if pvc.Annotations == nil {
+		pvc.Annotations = make(map[string]string)
+	}
+	pvc.Annotations[RHCOSGoldenPVCReadyDataAnnotation] = "true"
+	pvc.Annotations[RHCOSGoldenPVCArtifactIDAnnotation] = artifactID
+	pvc.Annotations[RHCOSGoldenPVCArtifactAnnotation] = artifact.MachineImage
+	pvc.Annotations[RHCOSGoldenPVCArtifactURLAnnotation] = artifact.URL
+	if err := infraClient.Patch(ctx, pvc, patch); err != nil {
+		return fmt.Errorf("failed to persist RHCOS golden PVC readiness: %w", err)
+	}
+	return nil
+}
+
+func ensureGoldenPVCSelectionRequest(
+	ctx context.Context,
+	c client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	releaseID string,
+) error {
+	if oacp.Annotations != nil &&
+		oacp.Annotations[RHCOSGoldenPVCTargetReleaseIDAnnotation] == releaseID {
+		return nil
+	}
+	if oacp.Annotations == nil {
+		oacp.Annotations = make(map[string]string)
+	}
+	oacp.Annotations[RHCOSGoldenPVCTargetReleaseIDAnnotation] = releaseID
+	delete(oacp.Annotations, RHCOSGoldenPVCTargetNameAnnotation)
+	delete(oacp.Annotations, RHCOSGoldenPVCTargetNamespaceAnnotation)
+	delete(oacp.Annotations, RHCOSGoldenPVCTargetArtifactIDAnnotation)
+	delete(oacp.Annotations, RHCOSGoldenPVCReadyAnnotation)
+	delete(oacp.Annotations, RHCOSGoldenPVCNamespaceAnnotation)
+	delete(oacp.Annotations, RHCOSGoldenPVCReadyArtifactIDAnnotation)
+	delete(oacp.Annotations, RHCOSGoldenPVCReadyReleaseIDAnnotation)
+	if err := c.Update(ctx, oacp); err != nil {
+		return fmt.Errorf("failed to persist RHCOS release selection: %w", err)
+	}
+	return nil
+}
+
+func persistGoldenPVCTarget(
+	ctx context.Context,
+	c client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	namespace string,
+	pvcName string,
+	artifactID string,
+	releaseID string,
+) error {
+	if oacp.Annotations != nil &&
+		oacp.Annotations[RHCOSGoldenPVCTargetReleaseIDAnnotation] == releaseID &&
+		oacp.Annotations[RHCOSGoldenPVCTargetNameAnnotation] == pvcName &&
+		oacp.Annotations[RHCOSGoldenPVCTargetNamespaceAnnotation] == namespace &&
+		oacp.Annotations[RHCOSGoldenPVCTargetArtifactIDAnnotation] == artifactID {
+		return nil
+	}
+	if oacp.Annotations == nil {
+		oacp.Annotations = make(map[string]string)
+	}
+	oacp.Annotations[RHCOSGoldenPVCTargetReleaseIDAnnotation] = releaseID
+	oacp.Annotations[RHCOSGoldenPVCTargetNameAnnotation] = pvcName
+	oacp.Annotations[RHCOSGoldenPVCTargetNamespaceAnnotation] = namespace
+	oacp.Annotations[RHCOSGoldenPVCTargetArtifactIDAnnotation] = artifactID
+	if err := c.Update(ctx, oacp); err != nil {
+		return fmt.Errorf("failed to persist target golden PVC annotation: %w", err)
+	}
+	return nil
+}
+
+func persistGoldenPVCAnnotation(
+	ctx context.Context,
+	c client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	namespace string,
+	pvcName string,
+	artifactID string,
+	releaseID string,
+) error {
+	if oacp.Annotations != nil &&
+		oacp.Annotations[RHCOSGoldenPVCReadyReleaseIDAnnotation] == releaseID &&
+		oacp.Annotations[RHCOSGoldenPVCReadyAnnotation] == pvcName &&
+		oacp.Annotations[RHCOSGoldenPVCNamespaceAnnotation] == namespace &&
+		oacp.Annotations[RHCOSGoldenPVCReadyArtifactIDAnnotation] == artifactID {
+		return nil
+	}
+	if oacp.Annotations == nil {
+		oacp.Annotations = make(map[string]string)
+	}
+	oacp.Annotations[RHCOSGoldenPVCReadyReleaseIDAnnotation] = releaseID
+	oacp.Annotations[RHCOSGoldenPVCReadyAnnotation] = pvcName
+	oacp.Annotations[RHCOSGoldenPVCNamespaceAnnotation] = namespace
+	oacp.Annotations[RHCOSGoldenPVCReadyArtifactIDAnnotation] = artifactID
+	if err := c.Update(ctx, oacp); err != nil {
+		return fmt.Errorf("failed to persist golden PVC annotation: %w", err)
+	}
+	return nil
+}
+
+func IsGoldenPVCSelectionCurrent(
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	pvcName string,
+	pvcNamespace string,
+) bool {
+	if oacp == nil || oacp.Annotations == nil {
+		return false
+	}
+	targetName := oacp.Annotations[RHCOSGoldenPVCTargetNameAnnotation]
+	targetNamespace := oacp.Annotations[RHCOSGoldenPVCTargetNamespaceAnnotation]
+	targetArtifactID := oacp.Annotations[RHCOSGoldenPVCTargetArtifactIDAnnotation]
+	targetReleaseID := oacp.Annotations[RHCOSGoldenPVCTargetReleaseIDAnnotation]
+	readyArtifactID := oacp.Annotations[RHCOSGoldenPVCReadyArtifactIDAnnotation]
+	readyReleaseID := oacp.Annotations[RHCOSGoldenPVCReadyReleaseIDAnnotation]
+
+	return targetName != "" &&
+		targetNamespace != "" &&
+		targetArtifactID != "" &&
+		targetReleaseID != "" &&
+		pvcName == targetName &&
+		pvcNamespace == targetNamespace &&
+		readyArtifactID == targetArtifactID &&
+		readyReleaseID == targetReleaseID
+}
+
+func ensureGoldenPVCSourceOnMachineTemplates(
+	ctx context.Context,
+	c client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	infraNamespace string,
+	pvcName string,
+) error {
+	ownerCluster, err := capiutil.GetOwnerCluster(ctx, c, oacp.ObjectMeta)
+	if err != nil {
+		return fmt.Errorf("failed to resolve owning Cluster for OACP %s/%s: %w", oacp.Namespace, oacp.Name, err)
+	}
+	if ownerCluster == nil {
+		return fmt.Errorf("OACP %s/%s has no owning Cluster", oacp.Namespace, oacp.Name)
+	}
+
+	machineDeployments := &clusterv1.MachineDeploymentList{}
+	if err := c.List(
+		ctx,
+		machineDeployments,
+		client.InNamespace(oacp.Namespace),
+		client.MatchingLabels{clusterv1.ClusterNameLabel: ownerCluster.Name},
+	); err != nil {
+		return fmt.Errorf("failed to list MachineDeployments for cluster %s: %w", ownerCluster.Name, err)
+	}
+	replacementNames := map[string]string{}
+	for index := range machineDeployments.Items {
+		machineDeployment := &machineDeployments.Items[index]
+		reference := machineDeployment.Spec.Template.Spec.InfrastructureRef
+		if reference.APIGroup != kubevirtInfraGroup ||
+			reference.Kind != kubevirtMachineTemplateKind ||
+			reference.Name == "" {
+			continue
+		}
+
+		replacementName, found := replacementNames[reference.Name]
+		if !found {
+			replacementName, err = ensureGoldenPVCReplacementMachineTemplate(
+				ctx, c, ownerCluster, oacp.Namespace, reference.Name, infraNamespace, pvcName,
+			)
+			if err != nil {
+				return err
+			}
+			replacementNames[reference.Name] = replacementName
+		}
+
+		if machineDeployment.Spec.Template.Spec.InfrastructureRef.Name == replacementName {
+			continue
+		}
+		patch := client.MergeFrom(machineDeployment.DeepCopy())
+		machineDeployment.Spec.Template.Spec.InfrastructureRef.Name = replacementName
+		if err := c.Patch(ctx, machineDeployment, patch); err != nil {
+			return fmt.Errorf(
+				"failed to point MachineDeployment %s/%s at RHCOS golden PVC machine template %s/%s: %w",
+				oacp.Namespace, machineDeployment.Name, oacp.Namespace, replacementName, err,
+			)
+		}
+	}
+	return nil
+}
+
+func ensureGoldenPVCReplacementMachineTemplate(
+	ctx context.Context,
+	c client.Client,
+	ownerCluster *clusterv1.Cluster,
+	namespace string,
+	templateName string,
+	infraNamespace string,
+	pvcName string,
+) (string, error) {
+	template := &unstructured.Unstructured{}
+	template.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   kubevirtInfraGroup,
+		Version: kubevirtMachineTemplateVersion,
+		Kind:    kubevirtMachineTemplateKind,
+	})
+	if err := c.Get(ctx, client.ObjectKey{Name: templateName, Namespace: namespace}, template); err != nil {
+		return "", fmt.Errorf("failed to get KubeVirt machine template %s/%s: %w", namespace, templateName, err)
+	}
+
+	updated := template.DeepCopy()
+	if err := SetGoldenPVCSourceOnMachineTemplate(updated, infraNamespace, pvcName); err != nil {
+		return "", fmt.Errorf("failed to select RHCOS golden PVC on machine template %s/%s: %w", namespace, templateName, err)
+	}
+	if reflect.DeepEqual(template.Object["spec"], updated.Object["spec"]) {
+		return templateName, nil
+	}
+
+	replacementName := replacementMachineTemplateName(templateName, pvcName)
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(template.GroupVersionKind())
+	err := c.Get(ctx, client.ObjectKey{Name: replacementName, Namespace: namespace}, existing)
+	if err == nil {
+		expected := existing.DeepCopy()
+		if err := SetGoldenPVCSourceOnMachineTemplate(expected, infraNamespace, pvcName); err != nil {
+			return "", fmt.Errorf("failed to validate RHCOS golden PVC machine template %s/%s: %w", namespace, replacementName, err)
+		}
+		if !reflect.DeepEqual(existing.Object["spec"], expected.Object["spec"]) {
+			return "", fmt.Errorf(
+				"RHCOS golden PVC machine template %s/%s does not match the requested PVC %s/%s",
+				namespace, replacementName, infraNamespace, pvcName,
+			)
+		}
+		return replacementName, nil
+	}
+	if !errors.IsNotFound(err) {
+		return "", fmt.Errorf("failed to check RHCOS golden PVC machine template %s/%s: %w", namespace, replacementName, err)
+	}
+
+	replacement := &unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": updated.Object["spec"],
+	}}
+	replacement.SetGroupVersionKind(template.GroupVersionKind())
+	replacement.SetName(replacementName)
+	replacement.SetNamespace(namespace)
+	replacement.SetLabels(template.GetLabels())
+	replacement.SetAnnotations(template.GetAnnotations())
+	replacement.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: clusterv1.GroupVersion.String(),
+		Kind:       "Cluster",
+		Name:       ownerCluster.Name,
+		UID:        ownerCluster.UID,
+	}})
+	if err := c.Create(ctx, replacement); err != nil {
+		if errors.IsAlreadyExists(err) {
+			if getErr := c.Get(ctx, client.ObjectKey{
+				Name: replacementName, Namespace: namespace,
+			}, existing); getErr != nil {
+				return "", fmt.Errorf("failed to check RHCOS golden PVC machine template %s/%s: %w", namespace, replacementName, getErr)
+			}
+			expected := existing.DeepCopy()
+			if setErr := SetGoldenPVCSourceOnMachineTemplate(expected, infraNamespace, pvcName); setErr != nil {
+				return "", fmt.Errorf("failed to validate RHCOS golden PVC machine template %s/%s: %w", namespace, replacementName, setErr)
+			}
+			if !reflect.DeepEqual(existing.Object["spec"], expected.Object["spec"]) {
+				return "", fmt.Errorf(
+					"RHCOS golden PVC machine template %s/%s does not match the requested PVC %s/%s",
+					namespace, replacementName, infraNamespace, pvcName,
+				)
+			}
+			return replacementName, nil
+		}
+		return "", fmt.Errorf("failed to create RHCOS golden PVC machine template %s/%s: %w", namespace, replacementName, err)
+	}
+	return replacementName, nil
+}
+
+func replacementMachineTemplateName(templateName, pvcName string) string {
+	suffix := shortResourceKey(templateName + "\x00" + pvcName)
+	prefix := templateName
+	maxPrefixLength := 253 - len(suffix) - 1
+	if len(prefix) > maxPrefixLength {
+		prefix = prefix[:maxPrefixLength]
+	}
+	return prefix + "-" + suffix
 }
 
 // isJobFailureCooldownElapsed checks whether enough time has passed since
@@ -244,31 +713,66 @@ func ResolveCDIImporterImage(ctx context.Context, c client.Client) (string, erro
 	return "", fmt.Errorf("%s env var not found in CDI deployment %s/%s", cdiImporterImageEnvVar, cdiDeploymentNamespace, cdiDeploymentName)
 }
 
-func resolveRHCOSImportImage(ctx context.Context, infraClient client.Client) (string, error) {
-	importImage, err := ResolveCDIImporterImage(ctx, infraClient)
-	if err == nil {
-		return importImage, nil
+func resolveRHCOSImportImage(ctx context.Context, infraClient, localClient client.Client) (string, error) {
+	var resolveErrs []error
+	clients := []client.Client{infraClient}
+	if localClient != nil && localClient != infraClient {
+		clients = append(clients, localClient)
+	}
+
+	for _, candidateClient := range clients {
+		importImage, err := ResolveCDIImporterImage(ctx, candidateClient)
+		if err == nil {
+			if candidateClient != infraClient {
+				ctrl.LoggerFrom(ctx).Info(
+					"using the management cluster's CDI importer image after infra discovery failed",
+					"error", resolveErrs[0],
+				)
+			}
+			return importImage, nil
+		}
+		resolveErrs = append(resolveErrs, err)
 	}
 
 	fallbackImage := strings.TrimSpace(os.Getenv(RelatedImageCDIImporterEnvVar))
 	if fallbackImage == "" {
-		return "", err
+		if len(resolveErrs) == 1 {
+			return "", fmt.Errorf("infra cluster: %w", resolveErrs[0])
+		}
+		return "", fmt.Errorf(
+			"infra cluster: %w; management cluster: %w",
+			resolveErrs[0], resolveErrs[len(resolveErrs)-1],
+		)
 	}
 
 	ctrl.LoggerFrom(ctx).Info(
 		"using configured CDI importer image after dynamic resolution failed",
 		"envVar", RelatedImageCDIImporterEnvVar,
-		"error", err,
+		"error", fmt.Errorf(
+			"infra cluster: %w; management cluster: %w",
+			resolveErrs[0], resolveErrs[len(resolveErrs)-1],
+		),
 	)
 	return fallbackImage, nil
 }
 
-func buildGoldenPVC(name, namespace string, oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane) *corev1.PersistentVolumeClaim {
+func buildGoldenPVC(
+	name string,
+	namespace string,
+	artifact *RHCOSArtifact,
+	artifactID string,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+) *corev1.PersistentVolumeClaim {
 	volumeMode := corev1.PersistentVolumeBlock
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
+			Annotations: map[string]string{
+				RHCOSGoldenPVCArtifactIDAnnotation:  artifactID,
+				RHCOSGoldenPVCArtifactAnnotation:    artifact.MachineImage,
+				RHCOSGoldenPVCArtifactURLAnnotation: artifact.URL,
+			},
 			Labels: map[string]string{
 				"capoa.openshift.io/cluster-name": oacp.Name,
 			},
@@ -291,7 +795,7 @@ func buildGoldenPVC(name, namespace string, oacp *controlplanev1alpha3.Openshift
 	return pvc
 }
 
-func buildRHCOSImportJob(name, namespace, pvcName, rhcosURL, jobImage string) *batchv1.Job {
+func buildRHCOSImportJob(name, namespace, pvcName, artifactID, rhcosURL, jobImage string) *batchv1.Job {
 	// The RHCOS kubevirt ociarchive is ~1GB compressed. The script extracts
 	// the qcow2 disk from the OCI layer and converts it to raw format using
 	// qemu-img (available in the CDI importer image, resolved dynamically from
@@ -365,6 +869,10 @@ echo "Disk write complete."
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
+			Annotations: map[string]string{
+				RHCOSJobArtifactIDAnnotation: artifactID,
+				RHCOSJobTargetPVCAnnotation:  pvcName,
+			},
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            ptr.To[int32](2),
@@ -412,99 +920,114 @@ echo "Disk write complete."
 	}
 }
 
-// ensureRHCOSURLResolved ensures the RHCOS ociarchive download URL has been extracted
-// from the release payload. Uses a lightweight Job that runs `oc adm release info`
-// to read coreos-stream.json and extracts the kubevirt ociarchive URL via jq.
-// The URL is written to /dev/termination-log and read by the controller from the
-// pod's termination message (no ConfigMap RBAC needed for the Job's ServiceAccount).
-// Returns the URL if resolved, or "" if the Job is still running.
-func ensureRHCOSURLResolved(
+// ensureRHCOSArtifactResolved resolves the exact machine-os-images reference and
+// RHCOS KubeVirt ociarchive URL from a release payload. The result is cached by
+// release-image identity so later z-streams cannot reuse an earlier payload's URL.
+func ensureRHCOSArtifactResolved(
 	ctx context.Context,
 	c client.Client,
 	namespace string,
-	majorMinor string,
+	releaseID string,
 	releaseImage string,
 	pullSecretName string,
 	resolvedCliImage string,
-) (string, error) {
+) (*RHCOSArtifact, error) {
 	log := ctrl.LoggerFrom(ctx)
 
-	// Check if URL is already resolved in ConfigMap
-	cmName := RHCOSURLConfigMapName + "-" + majorMinor
+	cmName := rhcosURLConfigMapName(releaseID)
 	cm := &corev1.ConfigMap{}
 	if err := c.Get(ctx, client.ObjectKey{Name: cmName, Namespace: namespace}, cm); err == nil {
-		if url := cm.Data[RHCOSURLConfigMapKey]; url != "" {
-			return url, nil
+		artifact := &RHCOSArtifact{
+			MachineImage: cm.Data[RHCOSMachineImageConfigMapKey],
+			URL:          cm.Data[RHCOSURLConfigMapKey],
 		}
+		if artifact.MachineImage != "" && artifact.URL != "" {
+			return artifact, nil
+		}
+	} else if !errors.IsNotFound(err) {
+		return nil, fmt.Errorf("failed to check RHCOS artifact ConfigMap: %w", err)
 	}
 
-	// Check/create the URL resolution Job
-	jobName := RHCOSURLJobNamePrefix + majorMinor
+	jobName := rhcosURLResolveJobName(releaseID)
 	existingJob := &batchv1.Job{}
 	err := c.Get(ctx, client.ObjectKey{Name: jobName, Namespace: namespace}, existingJob)
 	if err == nil {
 		if existingJob.Status.Succeeded > 0 {
-			url, logErr := ReadURLFromJobPod(ctx, c, jobName, namespace)
-			if logErr != nil || url == "" {
-				log.Info("RHCOS URL Job completed but could not read URL, deleting for retry", "error", logErr)
-				_ = c.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground))
-				return "", nil
+			artifact, logErr := ReadRHCOSArtifactFromJobPod(ctx, c, jobName, namespace)
+			if logErr != nil || artifact == nil {
+				log.Info("RHCOS artifact Job completed but result could not be read, deleting for retry", "error", logErr)
+				if err := c.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !errors.IsNotFound(err) {
+					return nil, fmt.Errorf("failed to delete invalid RHCOS artifact Job: %w", err)
+				}
+				return nil, nil
 			}
 			newCM := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: namespace},
-				Data:       map[string]string{RHCOSURLConfigMapKey: url},
+				Data: map[string]string{
+					RHCOSMachineImageConfigMapKey: artifact.MachineImage,
+					RHCOSURLConfigMapKey:          artifact.URL,
+				},
 			}
 			if createErr := c.Create(ctx, newCM); createErr != nil && !errors.IsAlreadyExists(createErr) {
-				return "", fmt.Errorf("failed to create RHCOS URL ConfigMap: %w", createErr)
+				return nil, fmt.Errorf("failed to create RHCOS artifact ConfigMap: %w", createErr)
 			}
-			log.Info("resolved RHCOS ociarchive URL from release payload", "url", url)
-			return url, nil
+			log.Info("resolved RHCOS artifact from release payload", "machineImage", artifact.MachineImage, "url", artifact.URL)
+			return artifact, nil
 		}
 		if existingJob.Status.Failed > 0 {
-			log.Info("RHCOS URL resolution Job failed, deleting for retry", "job", jobName)
-			_ = c.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground))
-			return "", nil
+			log.Info("RHCOS artifact resolution Job failed, deleting for retry", "job", jobName)
+			if err := c.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !errors.IsNotFound(err) {
+				return nil, fmt.Errorf("failed to delete failed RHCOS artifact Job: %w", err)
+			}
+			return nil, nil
 		}
-		log.V(1).Info("RHCOS URL resolution Job still running", "job", jobName)
-		return "", nil
+		log.V(1).Info("RHCOS artifact resolution Job still running", "job", jobName)
+		return nil, nil
 	}
 	if !errors.IsNotFound(err) {
-		return "", fmt.Errorf("failed to check RHCOS URL Job: %w", err)
+		return nil, fmt.Errorf("failed to check RHCOS artifact Job: %w", err)
 	}
 
-	job := buildRHCOSURLResolveJob(jobName, namespace, releaseImage, pullSecretName, GetJobImage(resolvedCliImage))
+	job := buildRHCOSURLResolveJob(
+		jobName, namespace, releaseID, releaseImage, pullSecretName, GetJobImage(resolvedCliImage),
+	)
 	if err := c.Create(ctx, job); err != nil {
 		if errors.IsAlreadyExists(err) {
-			return "", nil
+			return nil, nil
 		}
-		return "", fmt.Errorf("failed to create RHCOS URL resolve Job: %w", err)
+		return nil, fmt.Errorf("failed to create RHCOS artifact resolve Job: %w", err)
 	}
-	log.Info("created RHCOS URL resolution Job", "job", jobName)
-	return "", nil
+	log.Info("created RHCOS artifact resolution Job", "job", jobName)
+	return nil, nil
 }
 
-// ReadURLFromJobPod reads the termination message from the completed Job's pod.
-func ReadURLFromJobPod(ctx context.Context, c client.Client, jobName, namespace string) (string, error) {
+func ReadRHCOSArtifactFromJobPod(ctx context.Context, c client.Client, jobName, namespace string) (*RHCOSArtifact, error) {
 	pods := &corev1.PodList{}
 	if err := c.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels{"job-name": jobName}); err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, pod := range pods.Items {
-		if pod.Status.Phase == corev1.PodSucceeded {
-			for _, cs := range pod.Status.ContainerStatuses {
-				if cs.State.Terminated != nil && cs.State.Terminated.Message != "" {
-					result := strings.TrimSpace(cs.State.Terminated.Message)
-					if result != "" {
-						return result, nil
-					}
-				}
+		if pod.Status.Phase != corev1.PodSucceeded {
+			continue
+		}
+		for _, containerStatus := range pod.Status.ContainerStatuses {
+			if containerStatus.State.Terminated == nil || containerStatus.State.Terminated.Message == "" {
+				continue
+			}
+			artifact := &RHCOSArtifact{}
+			message := strings.TrimSpace(containerStatus.State.Terminated.Message)
+			if err := json.Unmarshal([]byte(message), artifact); err != nil {
+				return nil, fmt.Errorf("invalid RHCOS artifact result in pod %s: %w", pod.Name, err)
+			}
+			if artifact.MachineImage != "" && artifact.URL != "" {
+				return artifact, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("no completed pod found for job %s", jobName)
+	return nil, fmt.Errorf("no completed pod with a valid RHCOS artifact found for job %s", jobName)
 }
 
-func buildRHCOSURLResolveJob(name, namespace, releaseImage, pullSecretName, jobImage string) *batchv1.Job {
+func buildRHCOSURLResolveJob(name, namespace, releaseID, releaseImage, pullSecretName, jobImage string) *batchv1.Job {
 	script := `#!/bin/bash
 set -euo pipefail
 
@@ -529,13 +1052,16 @@ if [ -z "$URL" ] || [ "$URL" = "null" ]; then
   exit 1
 fi
 
-echo "$URL" > /dev/termination-log
+ARTIFACT=$(jq -n --arg machineImage "$MOS_IMAGE" --arg url "$URL" '{machineImage:$machineImage,url:$url}')
+echo "$ARTIFACT" > /dev/termination-log
 echo "Resolved: $URL"
 `
-	return buildPullSecretJob(name, namespace, releaseImage, pullSecretName, jobImage, script, "resolve-url",
+	job := buildPullSecretJob(name, namespace, releaseImage, pullSecretName, jobImage, script, "resolve-url",
 		corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("256Mi")},
 		corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
 	)
+	job.Annotations = map[string]string{RHCOSJobReleaseIdentityAnnotation: releaseID}
+	return job
 }
 
 // buildPullSecretJob creates a Job that runs a script with access to the release
@@ -584,6 +1110,99 @@ func buildPullSecretJob(name, namespace, releaseImage, pullSecretName, jobImage,
 			},
 		},
 	}
+}
+
+func SetGoldenPVCSource(infraMachine *unstructured.Unstructured, pvcNamespace, pvcName string) error {
+	if infraMachine == nil {
+		return fmt.Errorf("infrastructure machine is nil")
+	}
+	return setGoldenPVCSource(
+		infraMachine.Object,
+		"KubeVirt infrastructure machine",
+		pvcNamespace,
+		pvcName,
+		"spec", "virtualMachineTemplate", "spec", "dataVolumeTemplates",
+	)
+}
+
+func SetGoldenPVCSourceOnMachineTemplate(machineTemplate *unstructured.Unstructured, pvcNamespace, pvcName string) error {
+	if machineTemplate == nil {
+		return fmt.Errorf("KubeVirt machine template is nil")
+	}
+	return setGoldenPVCSource(
+		machineTemplate.Object,
+		"KubeVirt machine template",
+		pvcNamespace,
+		pvcName,
+		"spec", "template", "spec", "virtualMachineTemplate", "spec", "dataVolumeTemplates",
+	)
+}
+
+func setGoldenPVCSource(
+	object map[string]interface{},
+	description string,
+	pvcNamespace string,
+	pvcName string,
+	dataVolumeTemplatesPath ...string,
+) error {
+	if pvcNamespace == "" {
+		return fmt.Errorf("RHCOS golden PVC namespace is empty")
+	}
+	if pvcName == "" {
+		return fmt.Errorf("RHCOS golden PVC name is empty")
+	}
+
+	dataVolumeTemplates, found, err := unstructured.NestedSlice(
+		object, dataVolumeTemplatesPath...,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to read KubeVirt DataVolume templates: %w", err)
+	}
+	if !found || len(dataVolumeTemplates) == 0 {
+		return fmt.Errorf("%s has no DataVolume templates", description)
+	}
+
+	goldenSourceCount := 0
+	for index, templateValue := range dataVolumeTemplates {
+		template, ok := templateValue.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("DataVolume template at index %d is not an object", index)
+		}
+		sourcePVC, found, err := unstructured.NestedMap(template, "spec", "source", "pvc")
+		if err != nil {
+			return fmt.Errorf("failed to read DataVolume PVC source at index %d: %w", index, err)
+		}
+		if !found {
+			continue
+		}
+		sourceName, _, err := unstructured.NestedString(sourcePVC, "name")
+		if err != nil {
+			return fmt.Errorf("failed to read DataVolume source PVC name at index %d: %w", index, err)
+		}
+		if !strings.HasPrefix(sourceName, RHCOSGoldenPVCNamePrefix) {
+			continue
+		}
+		goldenSourceCount++
+		if err := unstructured.SetNestedField(template, pvcName, "spec", "source", "pvc", "name"); err != nil {
+			return fmt.Errorf("failed to set DataVolume source PVC name at index %d: %w", index, err)
+		}
+		if err := unstructured.SetNestedField(template, pvcNamespace, "spec", "source", "pvc", "namespace"); err != nil {
+			return fmt.Errorf("failed to set DataVolume source PVC namespace at index %d: %w", index, err)
+		}
+		dataVolumeTemplates[index] = template
+	}
+	if goldenSourceCount == 0 {
+		return fmt.Errorf("%s has no RHCOS golden PVC source", description)
+	}
+	if goldenSourceCount > 1 {
+		return fmt.Errorf("%s has %d RHCOS golden PVC sources; expected one", description, goldenSourceCount)
+	}
+	if err := unstructured.SetNestedSlice(
+		object, dataVolumeTemplates, dataVolumeTemplatesPath...,
+	); err != nil {
+		return fmt.Errorf("failed to write KubeVirt DataVolume templates: %w", err)
+	}
+	return nil
 }
 
 // extractMajorMinor returns "X.Y" from a version string like "4.20.24" or "4.20".

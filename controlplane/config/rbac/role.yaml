@@ -164,6 +164,7 @@ rules:
   verbs:
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - cluster.x-k8s.io
@@ -254,6 +255,15 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - infrastructure.cluster.x-k8s.io
+  resources:
+  - kubevirtmachinetemplates
+  verbs:
+  - create
+  - get
+  - list
   - watch
 - apiGroups:
   - operator.openshift.io

@@ -18,10 +18,10 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
-	jsonpatch "github.com/evanphx/json-patch/v5"
 	hiveext "github.com/openshift/assisted-service/api/hiveextension/v1beta1"
 	hivev1 "github.com/openshift/hive/apis/hive/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,32 +30,40 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/yaml"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	controllerfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	controlplanev1alpha3 "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/api/v1alpha3"
+	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/workloadclient"
 )
 
-func TestEnsureAgentClusterInstallSetsInstallInvoker(t *testing.T) {
-	tests := []struct {
-		name               string
-		infrastructureKind string
-		expectedInvoker    string
-	}{
-		{
-			name:               "KubeVirt infrastructure",
-			infrastructureKind: "KubevirtCluster",
-			expectedInvoker:    kubeVirtInstallInvoker,
-		},
-		{
-			name:               "metal3 infrastructure",
-			infrastructureKind: "Metal3Cluster",
-			expectedInvoker:    metal3InstallInvoker,
-		},
-	}
+type installInvokerClientGenerator struct {
+	tenantClient fakeclient.Client
+}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+func (g *installInvokerClientGenerator) GetWorkloadClusterClient([]byte) (fakeclient.Client, error) {
+	return g.tenantClient, nil
+}
+
+func (g *installInvokerClientGenerator) RemoveEtcdMember(context.Context, []byte, string) error {
+	return errors.New("not implemented")
+}
+
+func (g *installInvokerClientGenerator) ListEtcdMembers(context.Context, []byte) ([]workloadclient.EtcdMember, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (g *installInvokerClientGenerator) RemoveEtcdMemberByID(context.Context, []byte, uint64) error {
+	return errors.New("not implemented")
+}
+
+func (g *installInvokerClientGenerator) ProtectEtcdLeadership(context.Context, []byte, string, string) error {
+	return errors.New("not implemented")
+}
+
+func TestEnsureAgentClusterInstallDoesNotReferenceInstallInvokerManifests(t *testing.T) {
+	for _, infrastructureKind := range []string{"KubevirtCluster", "Metal3Cluster"} {
+		t.Run(infrastructureKind, func(t *testing.T) {
 			scheme := runtime.NewScheme()
 			utilruntime.Must(controlplanev1alpha3.AddToScheme(scheme))
 			utilruntime.Must(corev1.AddToScheme(scheme))
@@ -86,12 +94,12 @@ func TestEnsureAgentClusterInstallSetsInstallInvoker(t *testing.T) {
 				},
 				Spec: clusterv1.ClusterSpec{
 					InfrastructureRef: clusterv1.ContractVersionedObjectReference{
-						Kind: test.infrastructureKind,
+						Kind: infrastructureKind,
 					},
 				},
 			}
 
-			k8sClient := fakeclient.NewClientBuilder().
+			k8sClient := controllerfake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(oacp, clusterDeployment, cluster).
 				Build()
@@ -121,105 +129,227 @@ func TestEnsureAgentClusterInstallSetsInstallInvoker(t *testing.T) {
 			}, aci); err != nil {
 				t.Fatalf("failed to get AgentClusterInstall: %v", err)
 			}
-
-			expectedConfigMapName := getInstallInvokerConfigMapName(clusterDeployment)
-			foundRef := false
-			for _, ref := range aci.Spec.ManifestsConfigMapRefs {
-				if ref.Name == expectedConfigMapName {
-					foundRef = true
-					break
+			for _, reference := range aci.Spec.ManifestsConfigMapRefs {
+				if reference.Name == "test-cluster-capoa-install-invoker-manifests" {
+					t.Fatalf("unexpected install invoker manifest reference: %#v", aci.Spec.ManifestsConfigMapRefs)
 				}
-			}
-			if !foundRef {
-				t.Fatalf("expected AgentClusterInstall to reference %s, got %#v",
-					expectedConfigMapName, aci.Spec.ManifestsConfigMapRefs)
-			}
-
-			configMap := &corev1.ConfigMap{}
-			if err := k8sClient.Get(context.Background(), types.NamespacedName{
-				Name:      expectedConfigMapName,
-				Namespace: clusterDeployment.Namespace,
-			}, configMap); err != nil {
-				t.Fatalf("failed to get install invoker ConfigMap: %v", err)
-			}
-
-			expectedPatch := getInstallInvokerPatch(test.expectedInvoker)
-			if configMap.Data[installInvokerPatchFilename] != expectedPatch {
-				t.Fatalf("expected patch %q, got %q", expectedPatch, configMap.Data[installInvokerPatchFilename])
-			}
-
-			foundOwner := false
-			for _, ownerReference := range configMap.OwnerReferences {
-				if ownerReference.UID == oacp.UID {
-					foundOwner = true
-					break
-				}
-			}
-			if !foundOwner {
-				t.Fatalf("expected ConfigMap to be owned by %s, got %#v", oacp.Name, configMap.OwnerReferences)
 			}
 		})
 	}
 }
 
-func TestGetInstallInvokerPatchUpdatesOnlyInvoker(t *testing.T) {
+func TestEnsureInstallInvokerPatchesOnlyInvoker(t *testing.T) {
 	tests := []struct {
-		name            string
-		invoker         string
-		expectedInvoker string
+		name               string
+		infrastructureKind string
+		expectedInvoker    string
 	}{
 		{
-			name:            "KubeVirt infrastructure",
-			invoker:         kubeVirtInstallInvoker,
-			expectedInvoker: "capoa-kubevirt",
+			name:               "KubeVirt infrastructure",
+			infrastructureKind: "KubevirtCluster",
+			expectedInvoker:    "capoa-kubevirt",
 		},
 		{
-			name:            "metal3 infrastructure",
-			invoker:         metal3InstallInvoker,
-			expectedInvoker: "capoa-metal3",
+			name:               "metal3 infrastructure",
+			infrastructureKind: "Metal3Cluster",
+			expectedInvoker:    "capoa-metal3",
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			patchJSON, err := yaml.YAMLToJSON([]byte(getInstallInvokerPatch(test.invoker)))
-			if err != nil {
-				t.Fatalf("failed to convert install invoker patch to JSON: %v", err)
-			}
-			patch, err := jsonpatch.DecodePatch(patchJSON)
-			if err != nil {
-				t.Fatalf("failed to decode install invoker patch: %v", err)
-			}
+			scheme := runtime.NewScheme()
+			utilruntime.Must(controlplanev1alpha3.AddToScheme(scheme))
+			utilruntime.Must(corev1.AddToScheme(scheme))
+			utilruntime.Must(clusterv1.AddToScheme(scheme))
+			utilruntime.Must(hivev1.AddToScheme(scheme))
+			utilruntime.Must(hiveext.AddToScheme(scheme))
 
-			configMap := &corev1.ConfigMap{
+			oacp := &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-cluster",
+					Namespace: "test",
+				},
+				Status: controlplanev1alpha3.OpenshiftAssistedControlPlaneStatus{
+					Conditions: []metav1.Condition{{
+						Type:   string(controlplanev1alpha3.KubeconfigAvailableCondition),
+						Status: metav1.ConditionTrue,
+					}},
+				},
+			}
+			clusterDeployment := &hivev1.ClusterDeployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-cluster",
+					Namespace: "test",
+				},
+				Spec: hivev1.ClusterDeploymentSpec{
+					ClusterName: "hive-cluster-name",
+				},
+			}
+			cluster := &clusterv1.Cluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "capi-cluster-name",
+					Namespace: "test",
+				},
+				Spec: clusterv1.ClusterSpec{
+					InfrastructureRef: clusterv1.ContractVersionedObjectReference{
+						Kind: test.infrastructureKind,
+					},
+				},
+			}
+			kubeconfigSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "capi-cluster-name-kubeconfig",
+					Namespace: "test",
+				},
+				Data: map[string][]byte{"value": []byte("kubeconfig")},
+			}
+			tenantConfigMap := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      installInvokerConfigMapName,
+					Namespace: installInvokerConfigMapNamespace,
+				},
 				Data: map[string]string{
 					"invoker": "openshift-install",
-					"version": "4.19.0",
+					"version": "4.22.0",
 					"other":   "preserve-me",
 				},
 			}
-			configMapJSON, err := json.Marshal(configMap)
-			if err != nil {
-				t.Fatalf("failed to marshal openshift-install-manifests: %v", err)
+
+			managementClient := controllerfake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(oacp, clusterDeployment, cluster, kubeconfigSecret).
+				Build()
+			tenantClient := controllerfake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(tenantConfigMap).
+				Build()
+			reconciler := &ClusterDeploymentReconciler{
+				Client:                  managementClient,
+				Scheme:                  scheme,
+				WorkloadClientGenerator: &installInvokerClientGenerator{tenantClient: tenantClient},
 			}
-			patchedJSON, err := patch.Apply(configMapJSON)
+
+			result, err := reconciler.ensureInstallInvoker(context.Background(), clusterDeployment, oacp, cluster)
 			if err != nil {
-				t.Fatalf("failed to apply install invoker patch: %v", err)
+				t.Fatalf("ensureInstallInvoker() error = %v", err)
+			}
+			if !result.IsZero() {
+				t.Fatalf("expected no requeue, got %#v", result)
 			}
 
 			patchedConfigMap := &corev1.ConfigMap{}
-			if err := json.Unmarshal(patchedJSON, patchedConfigMap); err != nil {
-				t.Fatalf("failed to unmarshal patched openshift-install-manifests: %v", err)
+			if err := tenantClient.Get(context.Background(), types.NamespacedName{
+				Name:      installInvokerConfigMapName,
+				Namespace: installInvokerConfigMapNamespace,
+			}, patchedConfigMap); err != nil {
+				t.Fatalf("failed to get patched ConfigMap: %v", err)
 			}
 			if patchedConfigMap.Data["invoker"] != test.expectedInvoker {
 				t.Fatalf("expected invoker %q, got %q", test.expectedInvoker, patchedConfigMap.Data["invoker"])
 			}
-			if patchedConfigMap.Data["version"] != configMap.Data["version"] {
-				t.Fatalf("expected version to remain %q, got %q", configMap.Data["version"], patchedConfigMap.Data["version"])
+			if patchedConfigMap.Data["version"] != tenantConfigMap.Data["version"] {
+				t.Fatalf("expected version to remain %q, got %q", tenantConfigMap.Data["version"], patchedConfigMap.Data["version"])
 			}
-			if patchedConfigMap.Data["other"] != configMap.Data["other"] {
-				t.Fatalf("expected unrelated key to remain %q, got %q", configMap.Data["other"], patchedConfigMap.Data["other"])
+			if patchedConfigMap.Data["other"] != tenantConfigMap.Data["other"] {
+				t.Fatalf("expected unrelated key to remain %q, got %q", tenantConfigMap.Data["other"], patchedConfigMap.Data["other"])
 			}
 		})
+	}
+}
+
+func TestEnsureInstallInvokerWaitsForKubeconfig(t *testing.T) {
+	reconciler := &ClusterDeploymentReconciler{}
+	result, err := reconciler.ensureInstallInvoker(context.Background(), nil, &controlplanev1alpha3.OpenshiftAssistedControlPlane{}, nil)
+	if err != nil {
+		t.Fatalf("ensureInstallInvoker() error = %v", err)
+	}
+	if result.RequeueAfter != 30*time.Second {
+		t.Fatalf("expected a 30s requeue, got %#v", result)
+	}
+}
+
+func TestEnsureInstallInvokerCreatesConfigMapFromInstallerManifests(t *testing.T) {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(controlplanev1alpha3.AddToScheme(scheme))
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	utilruntime.Must(clusterv1.AddToScheme(scheme))
+	utilruntime.Must(hivev1.AddToScheme(scheme))
+	utilruntime.Must(hiveext.AddToScheme(scheme))
+
+	oacp := &controlplanev1alpha3.OpenshiftAssistedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test"},
+		Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
+			DistributionVersion: "4.22.18",
+		},
+		Status: controlplanev1alpha3.OpenshiftAssistedControlPlaneStatus{
+			Conditions: []metav1.Condition{{
+				Type:   string(controlplanev1alpha3.KubeconfigAvailableCondition),
+				Status: metav1.ConditionTrue,
+			}},
+		},
+	}
+	clusterDeployment := &hivev1.ClusterDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test"},
+		Spec:       hivev1.ClusterDeploymentSpec{ClusterName: "hive-cluster-name"},
+	}
+	cluster := &clusterv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "capi-cluster-name", Namespace: "test"},
+		Spec: clusterv1.ClusterSpec{
+			InfrastructureRef: clusterv1.ContractVersionedObjectReference{
+				Kind: "KubevirtCluster",
+			},
+		},
+	}
+	kubeconfigSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "capi-cluster-name-kubeconfig", Namespace: "test"},
+		Data:       map[string][]byte{"value": []byte("kubeconfig")},
+	}
+	managementClient := controllerfake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(oacp, clusterDeployment, cluster, kubeconfigSecret).
+		Build()
+	tenantManifestsConfigMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      installerManifestsConfigMapName,
+			Namespace: installInvokerConfigMapNamespace,
+		},
+		Data: map[string]string{"version": "v4.22.0"},
+	}
+	tenantClient := controllerfake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(tenantManifestsConfigMap).
+		Build()
+	reconciler := &ClusterDeploymentReconciler{
+		Client:                  managementClient,
+		Scheme:                  scheme,
+		WorkloadClientGenerator: &installInvokerClientGenerator{tenantClient: tenantClient},
+	}
+
+	result, err := reconciler.ensureInstallInvoker(context.Background(), clusterDeployment, oacp, cluster)
+	if err != nil {
+		t.Fatalf("ensureInstallInvoker() error = %v", err)
+	}
+	if !result.IsZero() {
+		t.Fatalf("expected no requeue, got %#v", result)
+	}
+
+	createdConfigMap := &corev1.ConfigMap{}
+	err = tenantClient.Get(context.Background(), types.NamespacedName{
+		Name:      installInvokerConfigMapName,
+		Namespace: installInvokerConfigMapNamespace,
+	}, createdConfigMap)
+	if err != nil {
+		t.Fatalf("failed to get created ConfigMap: %v", err)
+	}
+	if createdConfigMap.Data["invoker"] != kubeVirtInstallInvoker {
+		t.Fatalf("expected invoker %q, got %q", kubeVirtInstallInvoker, createdConfigMap.Data["invoker"])
+	}
+	if createdConfigMap.Data["version"] != tenantManifestsConfigMap.Data["version"] {
+		t.Fatalf(
+			"expected version %q, got %q",
+			tenantManifestsConfigMap.Data["version"],
+			createdConfigMap.Data["version"],
+		)
 	}
 }

@@ -201,10 +201,11 @@ func main() {
 		os.Exit(1)
 	}
 	if err = (&controlplanecontroller.ClusterDeploymentReconciler{
-		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
-		RemoteImage: releaseImageRepository,
-		APIReader:   mgr.GetAPIReader(),
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		RemoteImage:             releaseImageRepository,
+		APIReader:               mgr.GetAPIReader(),
+		WorkloadClientGenerator: clientGenerator,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterDeployment")
 		os.Exit(1)

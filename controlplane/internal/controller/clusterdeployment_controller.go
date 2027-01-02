@@ -32,6 +32,7 @@ import (
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/imageregistry"
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/kubevirt"
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/release"
+	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/controlplane/internal/workloadclient"
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/pkg/containers"
 	"github.com/openshift-assisted/cluster-api-provider-openshift-assisted/util"
 	logutil "github.com/openshift-assisted/cluster-api-provider-openshift-assisted/util/log"
@@ -47,7 +48,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/clientcmd"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	capiutil "sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/conditions"
@@ -70,10 +70,12 @@ const (
 	ignitionCASecretSuffix             = "-ignition-ca"
 	ignitionCASecretKey                = "tls.crt"
 	remoteIgnitionCARefreshInterval    = time.Hour
-	installInvokerManifestsSuffix      = "capoa-install-invoker-manifests"
-	installInvokerPatchFilename        = "openshift-install-manifests.yaml.patch_01_capoa_invoker"
+	installInvokerConfigMapNamespace   = "openshift-config"
+	installInvokerConfigMapName        = "openshift-install"
+	installerManifestsConfigMapName    = "openshift-install-manifests"
 	kubeVirtInstallInvoker             = "capoa-kubevirt"
 	metal3InstallInvoker               = "capoa-metal3"
+	installInvokerRequeueInterval      = 30 * time.Second
 )
 
 var (
@@ -83,9 +85,10 @@ var (
 // ClusterDeploymentReconciler reconciles a ClusterDeployment object
 type ClusterDeploymentReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
-	RemoteImage containers.RemoteImage
-	APIReader   client.Reader
+	Scheme                  *runtime.Scheme
+	RemoteImage             containers.RemoteImage
+	APIReader               client.Reader
+	WorkloadClientGenerator workloadclient.ClientGenerator
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -275,7 +278,7 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			log.Error(err, "failed to get infra cluster client")
 			return ctrl.Result{}, err
 		}
-		result, err := r.reconcileKubeVirtInfra(ctx, acp, clusterDeployment, releaseImageWithDigest, infraResult)
+		result, err := r.reconcileKubeVirtInfra(ctx, acp, clusterDeployment, cluster, releaseImageWithDigest, infraResult)
 		if err != nil || !result.IsZero() {
 			return result, err
 		}
@@ -290,6 +293,11 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 
+	invokerResult, err := r.ensureInstallInvoker(ctx, clusterDeployment, acp, cluster)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Requeue frequently during installation so the DNS proxy switches from the
 	// bootstrap IP to the API service once the tenant kubeconfig is available.
 	// After installation, reconcile slowly to keep the ingress Service selector
@@ -301,14 +309,11 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			kubeVirtDNSRequeue(
 				conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)),
 			),
+			invokerResult,
 		), nil
 	}
 
-	if !aciResult.IsZero() {
-		return aciResult, nil
-	}
-
-	return ctrl.Result{}, nil
+	return earliestRequeue(aciResult, invokerResult), nil
 }
 
 func earliestRequeue(results ...ctrl.Result) ctrl.Result {
@@ -340,6 +345,7 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 	ctx context.Context,
 	acp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
 	clusterDeployment *hivev1.ClusterDeployment,
+	cluster *clusterv1.Cluster,
 	releaseImageWithDigest string,
 	infraResult *kubevirt.InfraClientResult,
 ) (ctrl.Result, error) {
@@ -368,7 +374,7 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 
 	if conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)) &&
 		kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs) {
-		tenantClient, err := r.getWorkloadClient(ctx, clusterDeployment.Spec.ClusterName, acp.Namespace)
+		tenantClient, err := r.getWorkloadClient(ctx, cluster.Name, acp.Namespace)
 		if err != nil {
 			log.Error(err, "failed to create tenant client for ingress endpoints")
 			return ctrl.Result{}, err
@@ -565,12 +571,7 @@ func (r *ClusterDeploymentReconciler) getWorkloadClient(
 		return nil, err
 	}
 
-	restConfig, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse tenant kubeconfig: %w", err)
-	}
-	restConfig.Timeout = 10 * time.Second
-	tenantClient, err := client.New(restConfig, client.Options{})
+	tenantClient, err := r.WorkloadClientGenerator.GetWorkloadClusterClient(kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create tenant client: %w", err)
 	}
@@ -588,11 +589,7 @@ func (r *ClusterDeploymentReconciler) ensureAgentClusterInstall(
 
 	workerNodes := r.getWorkerNodesCount(ctx, cluster)
 	clusterNetwork, serviceNetwork := getClusterNetworks(cluster)
-	if err := r.ensureInstallInvokerManifests(ctx, clusterDeployment, &oacp, cluster); err != nil {
-		log.Error(err, "failed to ensure install invoker manifests ConfigMap")
-		return ctrl.Result{}, err
-	}
-	additionalManifests := getClusterAdditionalManifestRefs(clusterDeployment, oacp, cluster)
+	additionalManifests := getClusterAdditionalManifestRefs(oacp, cluster)
 
 	aci := &hiveext.AgentClusterInstall{
 		ObjectMeta: metav1.ObjectMeta{
@@ -960,7 +957,6 @@ func getClusterNetworks(cluster *clusterv1.Cluster) ([]hiveext.ClusterNetworkEnt
 }
 
 func getClusterAdditionalManifestRefs(
-	clusterDeployment *hivev1.ClusterDeployment,
 	acp controlplanev1alpha3.OpenshiftAssistedControlPlane,
 	cluster *clusterv1.Cluster,
 ) []hiveext.ManifestsConfigMapReference {
@@ -968,11 +964,6 @@ func getClusterAdditionalManifestRefs(
 	if len(acp.Spec.Config.ManifestsConfigMapRefs) > 0 {
 		additionalManifests = append(additionalManifests, acp.Spec.Config.ManifestsConfigMapRefs...)
 	}
-	additionalManifests = append(
-		additionalManifests,
-		hiveext.ManifestsConfigMapReference{Name: getInstallInvokerConfigMapName(clusterDeployment)},
-	)
-
 	if acp.Spec.Config.ImageRegistryRef != nil {
 		additionalManifests = append(additionalManifests, hiveext.ManifestsConfigMapReference{Name: imageregistry.ImageConfigMapName})
 	}
@@ -1008,30 +999,81 @@ func getClusterAdditionalManifestRefs(
 	return additionalManifests
 }
 
-func (r *ClusterDeploymentReconciler) ensureInstallInvokerManifests(
+func (r *ClusterDeploymentReconciler) ensureInstallInvoker(
 	ctx context.Context,
 	clusterDeployment *hivev1.ClusterDeployment,
 	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
 	cluster *clusterv1.Cluster,
-) error {
-	configMap := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      getInstallInvokerConfigMapName(clusterDeployment),
-			Namespace: clusterDeployment.Namespace,
-		},
+) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
+
+	if !conditions.IsTrue(oacp, string(controlplanev1alpha3.KubeconfigAvailableCondition)) {
+		return ctrl.Result{RequeueAfter: installInvokerRequeueInterval}, nil
 	}
 
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, configMap, func() error {
-		configMap.Data = map[string]string{
-			installInvokerPatchFilename: getInstallInvokerPatch(getInstallInvoker(cluster)),
+	tenantClient, err := r.getWorkloadClient(ctx, cluster.Name, clusterDeployment.Namespace)
+	if err != nil {
+		log.Error(err, "failed to create tenant client for installer invoker update")
+		return ctrl.Result{RequeueAfter: installInvokerRequeueInterval}, nil
+	}
+
+	configMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      installInvokerConfigMapName,
+			Namespace: installInvokerConfigMapNamespace,
+		},
+	}
+	if err := tenantClient.Get(ctx, client.ObjectKeyFromObject(configMap), configMap); err != nil {
+		if apierrors.IsNotFound(err) {
+			configMap.Data = map[string]string{
+				"invoker": getInstallInvoker(cluster),
+				"version": getInstallInvokerVersion(ctx, tenantClient, oacp),
+			}
+			if err := tenantClient.Create(ctx, configMap); err != nil {
+				log.Error(err, "failed to create installer invoker ConfigMap")
+				return ctrl.Result{}, err
+			}
+			log.Info("created installer invoker ConfigMap", "invoker", configMap.Data["invoker"])
+			return ctrl.Result{}, nil
 		}
-		return controllerutil.SetOwnerReference(oacp, configMap, r.Scheme)
-	})
-	return err
+		log.Error(err, "failed to get installer invoker ConfigMap")
+		return ctrl.Result{}, err
+	}
+
+	invoker := getInstallInvoker(cluster)
+	if configMap.Data == nil {
+		configMap.Data = map[string]string{}
+	}
+	if configMap.Data["invoker"] == invoker {
+		return ctrl.Result{}, nil
+	}
+
+	patch := client.MergeFrom(configMap.DeepCopy())
+	configMap.Data["invoker"] = invoker
+	if err := tenantClient.Patch(ctx, configMap, patch); err != nil {
+		log.Error(err, "failed to update installer invoker")
+		return ctrl.Result{}, err
+	}
+
+	log.Info("updated installer invoker", "invoker", invoker)
+	return ctrl.Result{}, nil
 }
 
-func getInstallInvokerConfigMapName(clusterDeployment *hivev1.ClusterDeployment) string {
-	return clusterDeployment.Name + "-" + installInvokerManifestsSuffix
+func getInstallInvokerVersion(
+	ctx context.Context,
+	tenantClient client.Client,
+	oacp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+) string {
+	manifests := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      installerManifestsConfigMapName,
+			Namespace: installInvokerConfigMapNamespace,
+		},
+	}
+	if err := tenantClient.Get(ctx, client.ObjectKeyFromObject(manifests), manifests); err == nil && manifests.Data["version"] != "" {
+		return manifests.Data["version"]
+	}
+	return oacp.Spec.DistributionVersion
 }
 
 func getInstallInvoker(cluster *clusterv1.Cluster) string {
@@ -1039,14 +1081,6 @@ func getInstallInvoker(cluster *clusterv1.Cluster) string {
 		return kubeVirtInstallInvoker
 	}
 	return metal3InstallInvoker
-}
-
-func getInstallInvokerPatch(invoker string) string {
-	return fmt.Sprintf(`---
-- op: replace
-  path: /data/invoker
-  value: %s
-`, invoker)
 }
 
 func (r *ClusterDeploymentReconciler) createImageRegistry(ctx context.Context, registryName, registryNamespace string) error {

@@ -1543,6 +1543,12 @@ func (r *OpenshiftAssistedControlPlaneReconciler) scaleUpControlPlane(ctx contex
 		apiServiceIP = kubevirt.GetAPIServiceClusterIP(ctx, r.Client, oacp.Name, oacp.Namespace)
 		if apiServiceIP == "" {
 			ctrl.LoggerFrom(ctx).Info("waiting for API service to be created before scaling up")
+			setConditionFalse(
+				oacp,
+				controlplanev1alpha3.MachinesCreatedCondition,
+				controlplanev1alpha3.KubeVirtAPIServiceUnavailableReason,
+				"waiting for the KubeVirt API service to be created before scaling up",
+			)
 			return nil, fmt.Errorf("API service not yet available for KubeVirt cluster, will retry")
 		}
 	}
@@ -1759,6 +1765,26 @@ func (r *OpenshiftAssistedControlPlaneReconciler) createInfraMachine(ctx context
 			return nil, clusterv1.ContractVersionedObjectReference{}, err
 		}
 		log.V(logutil.InfoLevel).Info("enforced bridge networking requirements on infrastructure machine", "machine", machineName)
+
+		goldenPVCName := oacp.Annotations[kubevirt.RHCOSGoldenPVCReadyAnnotation]
+		goldenPVCNamespace := oacp.Annotations[kubevirt.RHCOSGoldenPVCNamespaceAnnotation]
+		if !kubevirt.IsGoldenPVCSelectionCurrent(oacp, goldenPVCName, goldenPVCNamespace) {
+			setConditionFalse(
+				oacp,
+				controlplanev1alpha3.MachinesCreatedCondition,
+				controlplanev1alpha3.RHCOSGoldenPVCNotReadyReason,
+				"waiting for the current release's RHCOS golden PVC to finish importing",
+			)
+			return nil, clusterv1.ContractVersionedObjectReference{}, fmt.Errorf("RHCOS golden PVC is not ready")
+		}
+		if err := kubevirt.SetGoldenPVCSource(infraMachine, goldenPVCNamespace, goldenPVCName); err != nil {
+			log.Error(err, "failed to set RHCOS golden PVC source on infrastructure machine")
+			setConditionFalse(oacp, controlplanev1alpha3.MachinesCreatedCondition, controlplanev1alpha3.InfrastructureTemplateCloningFailedReason,
+				"error selecting RHCOS golden PVC: %v", err)
+			return nil, clusterv1.ContractVersionedObjectReference{}, err
+		}
+		log.V(logutil.InfoLevel).Info("selected RHCOS golden PVC on infrastructure machine", "machine", machineName,
+			"pvc", goldenPVCName, "namespace", goldenPVCNamespace)
 	}
 
 	if err := r.Create(ctx, infraMachine); err != nil {

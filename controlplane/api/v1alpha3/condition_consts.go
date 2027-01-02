@@ -62,6 +62,14 @@ const (
 	// generate a machine object.
 	MachineGenerationFailedReason = "MachineGenerationFailed"
 
+	// KubeVirtAPIServiceUnavailableReason (Severity=Info) documents that CAPOA is waiting for the
+	// KubeVirt API service before creating control-plane machines.
+	KubeVirtAPIServiceUnavailableReason = "KubeVirtAPIServiceUnavailable"
+
+	// RHCOSGoldenPVCNotReadyReason (Severity=Info) documents that CAPOA is waiting for the
+	// current release's RHCOS golden PVC to finish importing.
+	RHCOSGoldenPVCNotReadyReason = "RHCOSGoldenPVCNotReady"
+
 	// EtcdClusterHealthyCondition documents the health of the etcd cluster managed by the control plane.
 	EtcdClusterHealthyCondition clusterv1beta2.ConditionType = "EtcdClusterHealthy"
 

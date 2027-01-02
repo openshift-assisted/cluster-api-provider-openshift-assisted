@@ -57,6 +57,7 @@ var _ = Describe("EnsureExternalRoutes", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-cluster",
 				Namespace: "test-ns",
+				UID:       "test-uid",
 			},
 			Spec: controlplanev1alpha3.OpenshiftAssistedControlPlaneSpec{
 				Config: controlplanev1alpha3.OpenshiftAssistedControlPlaneConfigSpec{
@@ -66,12 +67,12 @@ var _ = Describe("EnsureExternalRoutes", func() {
 		}
 	})
 
-	It("should create API and ingress passthrough routes", func() {
+	It("should create bridge API and ingress passthrough routes", func() {
 		oacp.Spec.Config.APIVIPs = []string{"192.0.2.10"}
 		oacp.Spec.Config.IngressVIPs = []string{"192.0.2.11"}
 		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns")
+		err := kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns", true)
 		Expect(err).NotTo(HaveOccurred())
 
 		apiRoute := &unstructured.Unstructured{}
@@ -95,13 +96,16 @@ var _ = Describe("EnsureExternalRoutes", func() {
 
 		wildcardPolicy, _, _ := unstructured.NestedString(ingressRoute.Object, "spec", "wildcardPolicy")
 		Expect(wildcardPolicy).To(Equal("Subdomain"))
+
+		targetPort, _, _ := unstructured.NestedInt64(ingressRoute.Object, "spec", "port", "targetPort")
+		Expect(targetPort).To(Equal(int64(443)))
+		Expect(ingressRoute.GetOwnerReferences()).To(BeEmpty())
 	})
 
-	It("should not create the ingress wildcard route in pod networking", func() {
-		legacyRoute := managedIngressRoute("test-cluster-ingress-route", "wildcard.apps.test-cluster.apps.mgmt.example.com", "test-cluster")
-		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(legacyRoute).Build()
+	It("should create only the API route before the pod-network NodePort is known", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns")
+		err := kubevirt.EnsureExternalAPIRoute(ctx, fakeClient, oacp, "test-cluster", "test-ns")
 		Expect(err).NotTo(HaveOccurred())
 
 		routes := &unstructured.UnstructuredList{}
@@ -111,12 +115,104 @@ var _ = Describe("EnsureExternalRoutes", func() {
 		Expect(routes.Items[0].GetName()).To(Equal("test-cluster-api-route"))
 	})
 
+	It("should create the pod-network ingress wildcard route with the NodePort target", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		err := kubevirt.EnsureExternalIngressRoute(
+			ctx,
+			fakeClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+			"test-cluster-ingress-passthrough",
+			31234,
+			true,
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		routes := &unstructured.UnstructuredList{}
+		routes.SetGroupVersionKind(routeGVK)
+		Expect(fakeClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
+		Expect(routes.Items).To(HaveLen(1))
+
+		ingressRoute := &unstructured.Unstructured{}
+		ingressRoute.SetGroupVersionKind(routeGVK)
+		Expect(fakeClient.Get(ctx, client.ObjectKey{
+			Name:      "test-cluster-ingress-route",
+			Namespace: "test-ns",
+		}, ingressRoute)).To(Succeed())
+
+		termination, _, _ := unstructured.NestedString(ingressRoute.Object, "spec", "tls", "termination")
+		targetServiceName, _, _ := unstructured.NestedString(ingressRoute.Object, "spec", "to", "name")
+		_, insecurePolicyFound, _ := unstructured.NestedString(
+			ingressRoute.Object,
+			"spec",
+			"tls",
+			"insecureEdgeTerminationPolicy",
+		)
+		targetPort, _, _ := unstructured.NestedInt64(ingressRoute.Object, "spec", "port", "targetPort")
+		Expect(termination).To(Equal("passthrough"))
+		Expect(targetServiceName).To(Equal("test-cluster-ingress-passthrough"))
+		Expect(insecurePolicyFound).To(BeFalse())
+		Expect(targetPort).To(Equal(int64(31234)))
+		Expect(ingressRoute.GetOwnerReferences()).To(HaveLen(1))
+	})
+
+	It("should set a pod-network owner reference for the local infra cluster", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		err := kubevirt.EnsureExternalIngressRoute(
+			ctx,
+			fakeClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+			"test-cluster-ingress-passthrough",
+			31234,
+			true,
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		ingressRoute := &unstructured.Unstructured{}
+		ingressRoute.SetGroupVersionKind(routeGVK)
+		Expect(fakeClient.Get(ctx, client.ObjectKey{
+			Name:      "test-cluster-ingress-route",
+			Namespace: "test-ns",
+		}, ingressRoute)).To(Succeed())
+		Expect(ingressRoute.GetOwnerReferences()).To(HaveLen(1))
+		Expect(ingressRoute.GetOwnerReferences()[0].Name).To(Equal("test-cluster"))
+	})
+
+	It("should not set a pod-network owner reference for a remote infra cluster", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		err := kubevirt.EnsureExternalIngressRoute(
+			ctx,
+			fakeClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+			"test-cluster-ingress-passthrough",
+			31234,
+			false,
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		ingressRoute := &unstructured.Unstructured{}
+		ingressRoute.SetGroupVersionKind(routeGVK)
+		Expect(fakeClient.Get(ctx, client.ObjectKey{
+			Name:      "test-cluster-ingress-route",
+			Namespace: "test-ns",
+		}, ingressRoute)).To(Succeed())
+		Expect(ingressRoute.GetOwnerReferences()).To(BeEmpty())
+	})
+
 	It("should target the correct services", func() {
 		oacp.Spec.Config.APIVIPs = []string{"192.0.2.10"}
 		oacp.Spec.Config.IngressVIPs = []string{"192.0.2.11"}
 		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns")
+		err := kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns", true)
 		Expect(err).NotTo(HaveOccurred())
 
 		apiRoute := &unstructured.Unstructured{}
@@ -139,21 +235,144 @@ var _ = Describe("EnsureExternalRoutes", func() {
 		oacp.Spec.Config.IngressVIPs = []string{"192.0.2.11"}
 		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns")
+		err := kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns", true)
 		Expect(err).NotTo(HaveOccurred())
 
-		err = kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns")
+		err = kubevirt.EnsureExternalRoutes(ctx, fakeClient, oacp, "test-cluster", "test-ns", true)
 		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("should update the pod-network ingress target when the NodePort changes", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		Expect(kubevirt.EnsureExternalIngressRoute(
+			ctx,
+			fakeClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+			"test-cluster-ingress-passthrough",
+			31234,
+			false,
+		)).To(Succeed())
+		Expect(kubevirt.EnsureExternalIngressRoute(
+			ctx,
+			fakeClient,
+			oacp,
+			"test-cluster",
+			"test-ns",
+			"test-cluster-ingress-passthrough",
+			31235,
+			false,
+		)).To(Succeed())
+
+		ingressRoute := &unstructured.Unstructured{}
+		ingressRoute.SetGroupVersionKind(routeGVK)
+		Expect(fakeClient.Get(ctx, client.ObjectKey{
+			Name:      "test-cluster-ingress-route",
+			Namespace: "test-ns",
+		}, ingressRoute)).To(Succeed())
+		targetPort, _, _ := unstructured.NestedInt64(ingressRoute.Object, "spec", "port", "targetPort")
+		Expect(targetPort).To(Equal(int64(31235)))
 	})
 })
 
-var _ = Describe("EnsureTenantIngressRoutes", func() {
+var _ = Describe("IsExternalIngressRouteAdmitted", func() {
 	var (
-		ctx          context.Context
-		scheme       *runtime.Scheme
-		infraClient  client.Client
-		tenantClient client.Client
-		oacp         *controlplanev1alpha3.OpenshiftAssistedControlPlane
+		ctx        context.Context
+		scheme     *runtime.Scheme
+		fakeClient client.Client
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		scheme = runtime.NewScheme()
+		routeSchemeBuilder := runtime.NewSchemeBuilder(func(s *runtime.Scheme) error {
+			scheme.AddKnownTypeWithName(routeGVK, &unstructured.Unstructured{})
+			scheme.AddKnownTypeWithName(
+				schema.GroupVersionKind{Group: "route.openshift.io", Version: "v1", Kind: "RouteList"},
+				&unstructured.UnstructuredList{},
+			)
+			return nil
+		})
+		utilruntime.Must(routeSchemeBuilder.AddToScheme(scheme))
+	})
+
+	It("reports an admitted default router", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			ingressRouteWithStatus([]map[string]interface{}{
+				{
+					"routerName": "default",
+					"conditions": []interface{}{
+						map[string]interface{}{"type": "Admitted", "status": "True"},
+					},
+				},
+			}),
+		).Build()
+
+		admitted, err := kubevirt.IsExternalIngressRouteAdmitted(ctx, fakeClient, "test-cluster", "test-ns")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(admitted).To(BeTrue())
+	})
+
+	It("treats missing admission status as pending", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			ingressRouteWithStatus(nil),
+		).Build()
+
+		admitted, err := kubevirt.IsExternalIngressRouteAdmitted(ctx, fakeClient, "test-cluster", "test-ns")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(admitted).To(BeFalse())
+	})
+
+	It("returns an error when the default router rejects the Route", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			ingressRouteWithStatus([]map[string]interface{}{
+				{
+					"routerName": "default",
+					"conditions": []interface{}{
+						map[string]interface{}{
+							"type":    "Admitted",
+							"status":  "False",
+							"reason":  "WildcardsNotAllowed",
+							"message": "wildcard routes are not allowed",
+						},
+					},
+				},
+			}),
+		).Build()
+
+		admitted, err := kubevirt.IsExternalIngressRouteAdmitted(ctx, fakeClient, "test-cluster", "test-ns")
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("default router rejected ingress wildcard route"))
+		Expect(err.Error()).To(ContainSubstring("WildcardsNotAllowed"))
+		Expect(admitted).To(BeFalse())
+	})
+
+	It("waits when only another router has admitted the Route", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			ingressRouteWithStatus([]map[string]interface{}{
+				{
+					"routerName": "other",
+					"conditions": []interface{}{
+						map[string]interface{}{"type": "Admitted", "status": "True"},
+					},
+				},
+			}),
+		).Build()
+
+		admitted, err := kubevirt.IsExternalIngressRouteAdmitted(ctx, fakeClient, "test-cluster", "test-ns")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(admitted).To(BeFalse())
+	})
+})
+
+var _ = Describe("DeleteTenantIngressRoutes", func() {
+	var (
+		ctx        context.Context
+		scheme     *runtime.Scheme
+		fakeClient client.Client
+		oacp       *controlplanev1alpha3.OpenshiftAssistedControlPlane
 	)
 
 	BeforeEach(func() {
@@ -180,182 +399,30 @@ var _ = Describe("EnsureTenantIngressRoutes", func() {
 		}
 	})
 
-	It("mirrors HTTPS routes as passthrough and HTTP-only routes on port 80", func() {
-		infraClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
-		tenantClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-			tenantRoute("secure", "openshift-console", "console.apps.test-cluster.apps.mgmt.example.com", true),
-			tenantRoute("http-only", "test-app", "app.apps.test-cluster.apps.mgmt.example.com", false),
-			tenantRoute("outside", "test-app", "outside.example.com", false),
+	It("removes only Routes mirrored for the cluster", func() {
+		managedRoute := managedIngressRoute("managed", "managed.apps.test-cluster.apps.mgmt.example.com", "test-cluster")
+		otherClusterRoute := managedIngressRoute("other", "other.apps.other-cluster.apps.mgmt.example.com", "other-cluster")
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			oacp,
+			managedRoute,
+			otherClusterRoute,
 		).Build()
 
-		err := kubevirt.EnsureTenantIngressRoutes(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
+		Expect(kubevirt.DeleteTenantIngressRoutes(ctx, fakeClient, "test-cluster", "test-ns")).To(Succeed())
 
 		routes := &unstructured.UnstructuredList{}
 		routes.SetGroupVersionKind(routeGVK)
-		Expect(infraClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
-		Expect(routes.Items).To(HaveLen(2))
-
-		byHost := map[string]unstructured.Unstructured{}
-		for _, route := range routes.Items {
-			host, _, _ := unstructured.NestedString(route.Object, "spec", "host")
-			byHost[host] = route
-		}
-
-		secureRoute := byHost["console.apps.test-cluster.apps.mgmt.example.com"]
-		termination, _, _ := unstructured.NestedString(secureRoute.Object, "spec", "tls", "termination")
-		insecurePolicy, _, _ := unstructured.NestedString(secureRoute.Object, "spec", "tls", "insecureEdgeTerminationPolicy")
-		securePort, _, _ := unstructured.NestedInt64(secureRoute.Object, "spec", "port", "targetPort")
-		Expect(termination).To(Equal("passthrough"))
-		Expect(insecurePolicy).To(Equal("Redirect"))
-		Expect(securePort).To(Equal(int64(443)))
-
-		httpRoute := byHost["app.apps.test-cluster.apps.mgmt.example.com"]
-		_, found, _ := unstructured.NestedMap(httpRoute.Object, "spec", "tls")
-		httpPort, _, _ := unstructured.NestedInt64(httpRoute.Object, "spec", "port", "targetPort")
-		Expect(found).To(BeFalse())
-		Expect(httpPort).To(Equal(int64(80)))
-	})
-
-	It("removes managed routes whose tenant route disappeared", func() {
-		staleRoute := managedIngressRoute("stale", "stale.apps.test-cluster.apps.mgmt.example.com", "test-cluster")
-		infraClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp, staleRoute).Build()
-		tenantClient = fake.NewClientBuilder().WithScheme(scheme).Build()
-
-		err := kubevirt.EnsureTenantIngressRoutes(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-
-		routes := &unstructured.UnstructuredList{}
-		routes.SetGroupVersionKind(routeGVK)
-		Expect(infraClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
-		Expect(routes.Items).To(BeEmpty())
-	})
-
-	It("preserves HTTP access for path-based routes that share a host", func() {
-		sharedHost := "shared.apps.test-cluster.apps.mgmt.example.com"
-		infraClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
-		tenantClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-			tenantRoute("secure-path", "test-app", sharedHost, true, "/secure"),
-			tenantRoute("plain-path", "test-app", sharedHost, false, "/plain"),
-		).Build()
-
-		err := kubevirt.EnsureTenantIngressRoutes(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-
-		routes := &unstructured.UnstructuredList{}
-		routes.SetGroupVersionKind(routeGVK)
-		Expect(infraClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
-		Expect(routes.Items).To(HaveLen(3))
-
-		byPath := map[string][]unstructured.Unstructured{}
-		for _, route := range routes.Items {
-			path, _, _ := unstructured.NestedString(route.Object, "spec", "path")
-			byPath[path] = append(byPath[path], route)
-		}
-
-		Expect(byPath[""]).To(HaveLen(1))
-		secureRoute := byPath[""][0]
-		securePath, _, _ := unstructured.NestedString(secureRoute.Object, "spec", "path")
-		termination, _, _ := unstructured.NestedString(secureRoute.Object, "spec", "tls", "termination")
-		insecurePolicy, _, _ := unstructured.NestedString(secureRoute.Object, "spec", "tls", "insecureEdgeTerminationPolicy")
-		Expect(securePath).To(BeEmpty())
-		Expect(termination).To(Equal("passthrough"))
-		Expect(insecurePolicy).To(Equal("None"))
-
-		for _, path := range []string{"/plain", "/secure"} {
-			Expect(byPath[path]).To(HaveLen(1))
-			httpRoute := byPath[path][0]
-			_, tlsFound, _ := unstructured.NestedMap(httpRoute.Object, "spec", "tls")
-			targetPort, _, _ := unstructured.NestedInt64(httpRoute.Object, "spec", "port", "targetPort")
-			Expect(tlsFound).To(BeFalse())
-			Expect(targetPort).To(Equal(int64(80)))
-		}
-	})
-
-	It("preserves HTTP access for an HTTP root route that shares a host with TLS paths", func() {
-		sharedHost := "shared-root.apps.test-cluster.apps.mgmt.example.com"
-		infraClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
-		tenantClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-			tenantRoute("secure-path", "test-app", sharedHost, true, "/secure"),
-			tenantRoute("plain-root", "test-app", sharedHost, false, ""),
-		).Build()
-
-		err := kubevirt.EnsureTenantIngressRoutes(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-
-		routes := &unstructured.UnstructuredList{}
-		routes.SetGroupVersionKind(routeGVK)
-		Expect(infraClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
-		Expect(routes.Items).To(HaveLen(3))
-
-		passthroughRoutes := []unstructured.Unstructured{}
-		httpRoutes := []unstructured.Unstructured{}
-		for _, route := range routes.Items {
-			_, hasTLS, _ := unstructured.NestedMap(route.Object, "spec", "tls")
-			if hasTLS {
-				passthroughRoutes = append(passthroughRoutes, route)
-			} else {
-				httpRoutes = append(httpRoutes, route)
-			}
-		}
-
-		Expect(passthroughRoutes).To(HaveLen(1))
-		passthroughPath, _, _ := unstructured.NestedString(passthroughRoutes[0].Object, "spec", "path")
-		Expect(passthroughPath).To(BeEmpty())
-		termination, _, _ := unstructured.NestedString(passthroughRoutes[0].Object, "spec", "tls", "termination")
-		insecurePolicy, _, _ := unstructured.NestedString(passthroughRoutes[0].Object, "spec", "tls", "insecureEdgeTerminationPolicy")
-		Expect(termination).To(Equal("passthrough"))
-		Expect(insecurePolicy).To(Equal("None"))
-
-		Expect(httpRoutes).To(HaveLen(2))
-		httpPaths := make([]string, 0, len(httpRoutes))
-		for _, route := range httpRoutes {
-			path, _, _ := unstructured.NestedString(route.Object, "spec", "path")
-			targetPort, _, _ := unstructured.NestedInt64(route.Object, "spec", "port", "targetPort")
-			httpPaths = append(httpPaths, path)
-			Expect(targetPort).To(Equal(int64(80)))
-		}
-		Expect(httpPaths).To(ConsistOf("/", "/secure"))
-	})
-
-	It("updates a mirrored route when a tenant route changes from TLS to HTTP-only", func() {
-		transitionRoute := tenantRoute(
-			"transition",
-			"test-app",
-			"transition.apps.test-cluster.apps.mgmt.example.com",
-			true,
-		)
-		infraClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
-		tenantClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(transitionRoute).Build()
-
-		err := kubevirt.EnsureTenantIngressRoutes(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-
-		routes := &unstructured.UnstructuredList{}
-		routes.SetGroupVersionKind(routeGVK)
-		Expect(infraClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
+		Expect(fakeClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
 		Expect(routes.Items).To(HaveLen(1))
-		termination, found, _ := unstructured.NestedString(routes.Items[0].Object, "spec", "tls", "termination")
-		Expect(found).To(BeTrue())
-		Expect(termination).To(Equal("passthrough"))
+		Expect(routes.Items[0].GetName()).To(Equal("other"))
+	})
 
-		unstructured.RemoveNestedField(transitionRoute.Object, "spec", "tls")
-		Expect(tenantClient.Update(ctx, transitionRoute)).To(Succeed())
+	It("succeeds when no mirrored Routes remain", func() {
+		fakeClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(oacp).Build()
 
-		err = kubevirt.EnsureTenantIngressRoutes(ctx, infraClient, tenantClient, oacp, "test-cluster", "test-ns")
-		Expect(err).NotTo(HaveOccurred())
-
-		routes = &unstructured.UnstructuredList{}
-		routes.SetGroupVersionKind(routeGVK)
-		Expect(infraClient.List(ctx, routes, client.InNamespace("test-ns"))).To(Succeed())
-		Expect(routes.Items).To(HaveLen(1))
-		_, found, _ = unstructured.NestedMap(routes.Items[0].Object, "spec", "tls")
-		targetPort, _, _ := unstructured.NestedInt64(routes.Items[0].Object, "spec", "port", "targetPort")
-		Expect(found).To(BeFalse())
-		Expect(targetPort).To(Equal(int64(80)))
+		Expect(kubevirt.DeleteTenantIngressRoutes(ctx, fakeClient, "test-cluster", "test-ns")).To(Succeed())
 	})
 })
-
 var _ = Describe("GetHubRouterCanonicalHostname", func() {
 	It("returns the default router hostname from the IngressController domain", func() {
 		scheme := runtime.NewScheme()
@@ -443,5 +510,22 @@ func managedIngressRoute(name, host, clusterName string) *unstructured.Unstructu
 		"app":                           clusterName + "-tenant-ingress",
 		"cluster.x-k8s.io/cluster-name": clusterName,
 	})
+	return route
+}
+
+func ingressRouteWithStatus(ingresses []map[string]interface{}) *unstructured.Unstructured {
+	route := tenantRoute(
+		"test-cluster-ingress-route",
+		"test-ns",
+		"wildcard.apps.test-cluster.apps.mgmt.example.com",
+		true,
+	)
+	if ingresses != nil {
+		statusIngresses := make([]interface{}, 0, len(ingresses))
+		for _, ingress := range ingresses {
+			statusIngresses = append(statusIngresses, ingress)
+		}
+		Expect(unstructured.SetNestedSlice(route.Object, statusIngresses, "status", "ingress")).To(Succeed())
+	}
 	return route
 }

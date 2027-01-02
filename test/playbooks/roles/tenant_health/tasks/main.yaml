@@ -1,4 +1,175 @@
 ---
+- name: Read the tenant apps domain
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ health_kubeconfig }}"
+    api_version: config.openshift.io/v1
+    kind: Ingress
+    name: cluster
+  register: tenant_ingress_config
+  failed_when: tenant_ingress_config.resources | default([]) | length != 1
+
+- name: Set the tenant apps domain and immediate Route host
+  ansible.builtin.set_fact:
+    tenant_apps_domain: "{{ tenant_ingress_config.resources[0].spec.domain }}"
+    immediate_ingress_route_host: >-
+      {{ tenant_cluster_name }}-immediate.{{ tenant_ingress_config.resources[0].spec.domain }}
+
+- name: Wait for the tenant default IngressController to be admitted
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ health_kubeconfig }}"
+    api_version: operator.openshift.io/v1
+    kind: IngressController
+    namespace: openshift-ingress-operator
+    name: default
+  register: tenant_default_ingress_controller
+  until: >-
+    (tenant_default_ingress_controller.resources | default([]) | length == 1) and
+    (tenant_default_ingress_controller.resources[0].status.domain | default('') == tenant_apps_domain) and
+    (tenant_default_ingress_controller.resources[0].status.conditions | default([]) |
+     selectattr('type', 'equalto', 'Admitted') |
+     selectattr('status', 'equalto', 'True') | list | length == 1)
+  retries: "{{ high_retries | int }}"
+  delay: "{{ high_delay | int }}"
+
+- name: Wait for the tenant default-router NodePort Service
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ health_kubeconfig }}"
+    api_version: v1
+    kind: Service
+    namespace: openshift-ingress
+    name: capoa-router-nodeport-default
+  register: tenant_default_router_service
+  until: >-
+    (tenant_default_router_service.resources | default([]) | length == 1) and
+    (tenant_default_router_service.resources[0].spec.type | default('') == 'NodePort') and
+    ((tenant_default_router_service.resources[0].spec.ports | default([])) |
+     selectattr('name', 'equalto', 'https') |
+     map(attribute='nodePort') | first | default(0)) > 0
+  retries: "{{ high_retries | int }}"
+  delay: "{{ high_delay | int }}"
+
+- name: Assert that the tenant default-router passthrough is ready
+  ansible.builtin.assert:
+    that:
+      - tenant_default_ingress_controller.status.domain is defined
+      - tenant_default_ingress_controller.status.domain | length > 0
+      - tenant_default_ingress_controller.status.domain == tenant_apps_domain
+      - >-
+        tenant_default_ingress_controller.status.conditions | default([]) |
+        selectattr('type', 'equalto', 'Admitted') |
+        selectattr('status', 'equalto', 'True') | list | length == 1
+      - >-
+        tenant_default_router_service.resources[0].spec.selector | default({}) ==
+        {'ingresscontroller.operator.openshift.io/deployment-ingresscontroller': 'default'}
+      - tenant_default_router_service.resources[0].spec.type | default('') == 'NodePort'
+      - tenant_default_router_service.resources[0].spec.ports | default([]) | length == 1
+      - >-
+        (tenant_default_router_service.resources[0].spec.ports | default([])) |
+        selectattr('name', 'equalto', 'https') |
+        map(attribute='port') | first | default(0) == 443
+      - >-
+        (tenant_default_router_service.resources[0].spec.ports | default([])) |
+        selectattr('name', 'equalto', 'https') |
+        map(attribute='targetPort') | first | default(0) == 443
+      - >-
+        (tenant_default_router_service.resources[0].spec.ports | default([])) |
+        selectattr('name', 'equalto', 'https') |
+        map(attribute='protocol') | first | default('') == 'TCP'
+      - >-
+        (tenant_default_router_service.resources[0].spec.ports | default([])) |
+        selectattr('name', 'equalto', 'https') |
+        map(attribute='nodePort') | first | default(0) > 0
+    quiet: true
+
+- name: Create an immediate HTTPS passthrough Route through the default router
+  kubernetes.core.k8s:
+    kubeconfig: "{{ health_kubeconfig }}"
+    state: present
+    definition:
+      apiVersion: route.openshift.io/v1
+      kind: Route
+      metadata:
+        name: capoa-immediate-ingress
+        namespace: openshift-ingress-canary
+      spec:
+        host: "{{ immediate_ingress_route_host }}"
+        to:
+          kind: Service
+          name: ingress-canary
+        port:
+          targetPort: 8443
+        tls:
+          termination: passthrough
+
+- name: Wait for the immediate Route to be admitted
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ health_kubeconfig }}"
+    api_version: route.openshift.io/v1
+    kind: Route
+    namespace: openshift-ingress-canary
+    name: capoa-immediate-ingress
+  register: immediate_ingress_route
+  until: >-
+    (immediate_ingress_route.resources | default([]) | length == 1) and
+    (immediate_ingress_route.resources[0].status.ingress | default([]) |
+     selectattr('routerName', 'equalto', 'default') |
+     selectattr('conditions', 'defined') |
+     map(attribute='conditions') | flatten |
+     selectattr('type', 'equalto', 'Admitted') |
+     selectattr('status', 'equalto', 'True') | list | length > 0)
+  retries: "{{ high_retries | int }}"
+  delay: "{{ high_delay | int }}"
+
+- name: Probe the new Route immediately over HTTPS
+  ansible.builtin.uri:
+    url: "https://{{ immediate_ingress_route_host }}"
+    validate_certs: false
+    return_content: true
+    status_code:
+      - 200
+      - 503
+  register: immediate_https_probe
+  until: immediate_https_probe.status | default(0) == 200
+  retries: 20
+  delay: 3
+
+- name: Assert that the new HTTPS Route serves the canary
+  ansible.builtin.assert:
+    that:
+      - immediate_https_probe.status == 200
+      - "'Healthcheck requested' in immediate_https_probe.content"
+    quiet: true
+
+- name: Probe the new Route over unsupported plain HTTP
+  ansible.builtin.uri:
+    url: "http://{{ immediate_ingress_route_host }}"
+    validate_certs: false
+    status_code:
+      - 200
+      - 201
+      - 204
+      - 301
+      - 302
+      - 303
+      - 307
+      - 308
+      - 400
+      - 401
+      - 403
+      - 404
+      - 500
+      - 502
+      - 503
+      - 504
+  register: immediate_http_probe
+  failed_when: false
+
+- name: Assert that plain HTTP is not served as HTTP 200
+  ansible.builtin.assert:
+    that:
+      - immediate_http_probe.status | default(0) != 200
+    quiet: true
+
 - name: Wait for the tenant ClusterVersion to become available
   kubernetes.core.k8s_info:
     kubeconfig: "{{ health_kubeconfig }}"

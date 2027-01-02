@@ -191,8 +191,6 @@ func (r *ClusterDeploymentReconciler) ignitionCASecretToClusterDeployments(
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=endpoints,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=endpoints/restricted,verbs=create
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
@@ -290,14 +288,29 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 
+	kubeVirtIngressResult := ctrl.Result{}
+	if isKubeVirtInfra(cluster) {
+		result, err := r.reconcileKubeVirtIngressPassthrough(
+			ctx,
+			acp,
+			clusterDeployment,
+			infraResult,
+		)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		kubeVirtIngressResult = result
+	}
+
 	// Requeue frequently during installation so the DNS proxy switches from the
 	// bootstrap IP to the API service once the tenant kubeconfig is available.
-	// After installation, reconcile slowly to keep the ingress Service selector
-	// and hub router CNAME current.
+	// After installation, reconcile slowly to keep the guest ingress NodePort
+	// target and hub router CNAME current.
 	if isKubeVirtInfra(cluster) &&
 		kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs) {
 		return earliestRequeue(
 			aciResult,
+			kubeVirtIngressResult,
 			kubeVirtDNSRequeue(
 				conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)),
 			),
@@ -350,7 +363,14 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 		return result, err
 	}
 
-	serviceDNSConfig, err := kubevirt.EnsureExternalAccessServices(ctx, infraResult.Client, acp, clusterDeployment.Spec.ClusterName, infraNamespace)
+	serviceDNSConfig, err := kubevirt.EnsureExternalAccessServices(
+		ctx,
+		infraResult.Client,
+		acp,
+		clusterDeployment.Spec.ClusterName,
+		infraNamespace,
+		infraResult.IsRemote,
+	)
 	if err != nil {
 		log.Error(err, "failed to create external access services")
 		return ctrl.Result{}, err
@@ -359,42 +379,30 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 	manifestDNSConfig := r.reconcileDNSProxy(ctx, acp, infraResult, clusterDeployment, serviceDNSConfig, infraNamespace)
 
 	if err := kubevirt.EnsureIngressControllerWildcardPolicy(ctx, infraResult.Client); err != nil {
-		log.V(1).Info("could not ensure IngressController wildcard policy (may require cluster-admin, assuming pre-configured)", "error", err)
+		log.Error(err, "could not ensure IngressController wildcard policy; pod-network ingress will validate it after ACI reconciliation")
 	}
-	if err := kubevirt.EnsureExternalRoutes(ctx, infraResult.Client, acp, clusterDeployment.Spec.ClusterName, infraNamespace); err != nil {
+	podNetworking := kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs)
+	if podNetworking {
+		if err := kubevirt.EnsureExternalAPIRoute(
+			ctx,
+			infraResult.Client,
+			acp,
+			clusterDeployment.Spec.ClusterName,
+			infraNamespace,
+		); err != nil {
+			log.Error(err, "failed to ensure external API route")
+			return ctrl.Result{}, err
+		}
+	} else if err := kubevirt.EnsureExternalRoutes(
+		ctx,
+		infraResult.Client,
+		acp,
+		clusterDeployment.Spec.ClusterName,
+		infraNamespace,
+		!infraResult.IsRemote,
+	); err != nil {
 		log.Error(err, "failed to ensure external routes")
 		return ctrl.Result{}, err
-	}
-
-	if conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)) &&
-		kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs) {
-		tenantClient, err := r.getWorkloadClient(ctx, clusterDeployment.Spec.ClusterName, acp.Namespace)
-		if err != nil {
-			log.Error(err, "failed to create tenant client for ingress endpoints")
-			return ctrl.Result{}, err
-		}
-		if err := kubevirt.EnsureIngressServiceEndpoints(
-			ctx,
-			infraResult.Client,
-			tenantClient,
-			acp,
-			clusterDeployment.Spec.ClusterName,
-			infraNamespace,
-		); err != nil {
-			log.Error(err, "failed to ensure tenant router ingress endpoints")
-			return ctrl.Result{}, err
-		}
-		if err := kubevirt.EnsureTenantIngressRoutes(
-			ctx,
-			infraResult.Client,
-			tenantClient,
-			acp,
-			clusterDeployment.Spec.ClusterName,
-			infraNamespace,
-		); err != nil {
-			log.Error(err, "failed to ensure tenant ingress routes")
-			return ctrl.Result{}, err
-		}
 	}
 
 	pullSecretData := []byte{}
@@ -438,6 +446,97 @@ func (r *ClusterDeploymentReconciler) reconcileKubeVirtInfra(
 			log.Error(err, "failed to ensure MCS proxy")
 			return ctrl.Result{}, err
 		}
+	}
+
+	return ctrl.Result{}, nil
+}
+
+func (r *ClusterDeploymentReconciler) reconcileKubeVirtIngressPassthrough(
+	ctx context.Context,
+	acp *controlplanev1alpha3.OpenshiftAssistedControlPlane,
+	clusterDeployment *hivev1.ClusterDeployment,
+	infraResult *kubevirt.InfraClientResult,
+) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
+	podNetworking := kubevirt.IsPodNetworking(acp.Spec.Config.APIVIPs, acp.Spec.Config.IngressVIPs)
+	if !conditions.IsTrue(acp, string(controlplanev1alpha3.KubeconfigAvailableCondition)) || !podNetworking {
+		return ctrl.Result{}, nil
+	}
+
+	tenantClient, err := r.getWorkloadClient(ctx, clusterDeployment.Spec.ClusterName, acp.Namespace)
+	if err != nil {
+		log.Error(err, "failed to create tenant client for ingress passthrough")
+		return ctrl.Result{}, err
+	}
+	nodePort, err := kubevirt.EnsureIngressNodePortPassthrough(
+		ctx,
+		infraResult.Client,
+		tenantClient,
+		acp,
+		clusterDeployment.Spec.ClusterName,
+		infraResult.Namespace,
+		infraResult.IsRemote,
+	)
+	if err != nil {
+		log.Error(err, "failed to ensure tenant ingress NodePort passthrough")
+		return ctrl.Result{}, err
+	}
+	if nodePort == 0 {
+		log.V(1).Info("waiting for tenant apps ingress HTTPS NodePort")
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+
+	if err := kubevirt.EnsureIngressControllerWildcardPolicy(ctx, infraResult.Client); err != nil {
+		log.Error(err, "failed to ensure IngressController wildcard policy for pod-network ingress")
+		return ctrl.Result{}, err
+	}
+
+	if err := kubevirt.EnsureExternalIngressRoute(
+		ctx,
+		infraResult.Client,
+		acp,
+		clusterDeployment.Spec.ClusterName,
+		infraResult.Namespace,
+		clusterDeployment.Spec.ClusterName+kubevirt.IngressPassthroughServiceNameSuffix,
+		int(nodePort),
+		!infraResult.IsRemote,
+	); err != nil {
+		log.Error(err, "failed to ensure external ingress route")
+		return ctrl.Result{}, err
+	}
+
+	admitted, err := kubevirt.IsExternalIngressRouteAdmitted(
+		ctx,
+		infraResult.Client,
+		clusterDeployment.Spec.ClusterName,
+		infraResult.Namespace,
+	)
+	if err != nil {
+		log.Error(err, "failed to verify external ingress route admission")
+		return ctrl.Result{}, err
+	}
+	if !admitted {
+		log.V(1).Info("waiting for the default infra router to admit the ingress wildcard route")
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+
+	if err := kubevirt.DeleteTenantIngressRoutes(
+		ctx,
+		infraResult.Client,
+		clusterDeployment.Spec.ClusterName,
+		infraResult.Namespace,
+	); err != nil {
+		log.Error(err, "failed to remove legacy tenant ingress Routes")
+		return ctrl.Result{}, err
+	}
+	if err := kubevirt.DeleteLegacyIngressService(
+		ctx,
+		infraResult.Client,
+		clusterDeployment.Spec.ClusterName,
+		infraResult.Namespace,
+	); err != nil {
+		log.Error(err, "failed to remove legacy ingress Service")
+		return ctrl.Result{}, err
 	}
 
 	return ctrl.Result{}, nil

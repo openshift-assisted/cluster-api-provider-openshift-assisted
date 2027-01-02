@@ -27,6 +27,6 @@ go.work
 *.swp
 *.swo
 *~
-hack/**/__pycache__/*
+__pycache__/
 test/e2e/manifests/infrastructure-operator/kustomization.yaml
 docs/superpowers/

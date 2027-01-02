@@ -22,7 +22,24 @@
     name: libvirtd
     enabled: true
     state: started
+# Use the same interpreter the kubernetes modules run under.
 - name: Install kubernetes python package
-  ansible.builtin.pip:
-    name:
-      - kubernetes
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.discovered_interpreter_python }}"
+      - "-m"
+      - "pip"
+      - "install"
+      - "kubernetes"
+  register: kubernetes_install
+  changed_when: "'Successfully installed' in kubernetes_install.stdout"
+
+- name: Verify kubernetes python package is importable
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.discovered_interpreter_python }}"
+      - "-c"
+      - "import kubernetes; print(kubernetes.__version__)"
+  changed_when: false
+  register: kubernetes_python_verify
+  failed_when: kubernetes_python_verify.rc != 0
